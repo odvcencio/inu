@@ -43,7 +43,7 @@ For a Glimmer server, try automatic reasoning first on a multi-step task.
 
 Without `--reasoning`, Inu leaves the choice to the server. The native Glimmer server answers directly by default. `auto` asks for medium reasoning during planning and review, and after the latest command fails. It goes back to the server default after a successful command. Use `low`, `medium`, `high` or `xhigh` to request a fixed effort on every turn. Extra reasoning takes time and consumes context. These options also work with `swarm` and require `--local`. Other models must support the requested effort.
 
-With `--progress`, Inu shows prompt, cached, completion and reasoning token counts when the server supplies usage. After each turn, a native Glimmer server with phase timings also reports milliseconds spent processing the prompt, reasoning and generating the answer. Inu writes these measurements to stderr so pipelines can read the result from stdout. A Glimmer worker uses its Cells workspace ID as a prompt cache key. Alternating workers can reuse matching prompt prefixes without mixing their sessions. The server processes one request at a time.
+With `--progress`, Inu shows prompt, cached, completion and reasoning token counts when the server supplies usage. After each turn, a native Glimmer server with phase timings also reports milliseconds spent processing the prompt, reasoning and generating the answer. Inu writes these measurements to stderr so pipelines can read the result from stdout. A Glimmer worker uses its Cells workspace ID as a prompt cache key. Alternating workers can reuse matching prompt prefixes without mixing their sessions. The parallel Kuda server shares each decode step across up to four workers. With `--progress`, the peak batch size and the number of shared steps show whether requests overlapped.
 
 For Glimmer, Inu sends a 12 KiB window of recent steps plus the assignment and retains the latest user follow-up when it falls outside that window. Long tool output keeps the beginning and end, with `output_omitted_bytes` recording the size of the gap. Use a focused command to inspect any missing lines. The journal keeps the original captured tool results. The stdio protocol and other models keep their existing context window.
 
@@ -101,7 +101,7 @@ The executable path must be absolute. Arguments go directly to Cells. A model ca
 
 ## Schedule a swarm
 
-For long workers, use a build of Eusocia that honors explicit step timeouts. The original 0.11.0 local executor hardcoded a minute per subprocess. Rebuild with `kuda run build.kd -- build` and put that checkout's `dist` first on PATH. Check the resolved version with `inu doctor`. Inu also works with Eusocia 0.10.2.
+Use an Eusocia build that schedules independent local steps concurrently and honors explicit step timeouts. Check the active version with `inu doctor`. The installed 0.10.2 supports concurrent steps. For native 0.11, use the build with concurrent literal `exec` support and leave `--worker-timeout-ms` at its default of zero. Earlier 0.11 builds could serialize workers or end a step after one minute.
 
 Run the following from the project you want the workers to inspect.
 
@@ -124,6 +124,27 @@ eusocia run --no-cache --format json jobs.eus
 Each assignment has a unique `name`, a `prompt` and optionally one earlier name in `after`. Names start with a lowercase ASCII letter and contain up to 32 lowercase letters, digits or underscores. Inu validates the entire batch before dispatch. Eusocia schedules up to four workers at a time and returns its JSON run report. Each worker reports its own workspace. A dependency gates execution on success. It does not transfer edits or output between workspaces.
 
 Emitted recipes use absolute paths and contain reversible Base64 task data. Treat them, process arguments and Eusocia history as project data. Keep credentials out of prompts. Re-emit the recipe if an executable moves.
+
+## Talk to workers during a run
+
+Add `--coordinator /absolute/path` to `swarm`, `run` or `resume` with `--local` or `--model`. The coordinator is a trusted host executable that you choose. It runs outside Cells with your permissions. Keep it outside the project and handle worker messages as untrusted data. Use a separate state directory per swarm if you want to share information between calls.
+
+Inu starts the program once per event and writes one JSON object to its stdin. Independent workers can call it at the same time. Each event includes `name`, `workspace`, `event` and `message`. Glimmer can also supply `peak_batch` and `batched_steps` for the preceding model turn.
+
+| Event | Message | Coordinator response |
+|---|---|---|
+| `start` | Original assignment | Continue or add instructions |
+| `tool` | Executable path, with `exit_code` in a separate field | Continue or redirect the worker |
+| `ask` | Worker question sent with `{"ask":"Which label?"}` | Reply to the worker |
+| `final` | Proposed answer after any required verification | Continue to accept or reply to request another turn |
+
+Return exactly one JSON object and exit successfully. Use `{"continue":true}` or `{"reply":"Use the blue label."}`. A reply becomes a user step in the session journal. A revision keeps the previous answer as a proposal. An invalid response or unanswered question stops that worker. Supply the coordinator again when resuming.
+
+A worker waits for each coordinator call. Avoid waiting on a dependent or queued worker. The following opt-in test uses two independent workers, a temporary host coordinator and a synthetic project. The coordinator passes each worker’s number to its peer. It checks both final answers and verifies that the server decoded them together. Run it with the parallel native Glimmer server on loopback, or add `--peer IP:PORT` for a trusted tailnet server.
+
+```sh
+INU_PORT=8421 python3 tests/live_swarm.py
+```
 
 ## Review and keep changes
 

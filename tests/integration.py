@@ -63,7 +63,22 @@ class Chat(BaseHTTPRequestHandler):
             else:
                 assert req["reasoning_effort"] == "medium"
 
-        if history["prompt"] == "auto recovery":
+        if history["prompt"] == "coordinate":
+            assert history["coordinator"]
+            steps = history["steps"]
+            if len(steps) == 1:
+                assert steps == [{"user": "inspect input"}]
+                reply = {"argv": ["/bin/cat", "input"]}
+            elif len(steps) == 3:
+                assert steps[-1] == {"user": "ask for a label"}
+                reply = {"ask": "which label?"}
+            elif len(steps) == 5:
+                assert steps[-2] == {"ask": "which label?"}
+                reply = {"final": steps[-1]["user"]}
+            else:
+                assert len(steps) == 7 and steps[-2] == {"proposal": "tentative"}
+                reply = {"final": steps[-1]["user"]}
+        elif history["prompt"] == "auto recovery":
             reply = [{"argv": ["/bin/false"]}, {"argv": ["/bin/true"]}, {"final":"recovered"}][len(history["steps"])]
         elif history["prompt"] == "find the failure":
             reply = {"final": "observed"} if history["steps"] else {"argv": ["/bin/cat", "build.txt"]}
@@ -232,6 +247,47 @@ fi""")
             assert recovered.stdout == "recovered"
             assert recovered.stderr.count("Glimmer prefill 17 ms, reasoning 35 ms, answer 9 ms") == 3
             check("auto reasoning", sequence=["direct", "medium", "direct"])
+            coordinator = scratch / "coordinator"
+            coordinator.write_text("""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+event = json.load(sys.stdin)
+agent, kind = event["name"], event["event"]
+with Path(__file__).with_name(agent + ".events").open("a") as log:
+    print(json.dumps(event), file=log)
+if kind == "start":
+    print(json.dumps({"reply": "inspect input"}))
+elif kind == "tool":
+    assert event["exit_code"] == 0 and event["message"] == "/bin/cat"
+    print(json.dumps({"reply": "ask for a label"}))
+elif kind == "ask":
+    assert event["message"] == "which label?"
+    print(json.dumps({"reply": "tentative"}))
+elif event["message"] == "tentative":
+    print(json.dumps({"reply": agent + " approved"}))
+else:
+    assert event["message"] == agent + " approved"
+    print(json.dumps({"continue": True}))
+""")
+            coordinator.chmod(0o700)
+            pair = task("birch", "coordinate") + task("cedar", "coordinate")
+            run = json.loads(call(INU, "swarm", "--local", "fixture", "--coordinator", coordinator,
+                                  data=pair, env=local))
+            assert run["succeeded"]
+            for name in ("birch", "cedar"):
+                result = worker(run, name)
+                assert result["output"] == name + " approved"
+                events = list(map(json.loads, (scratch / (name + ".events")).read_text().splitlines()))
+                assert [e["event"] for e in events] == ["start", "tool", "ask", "final", "final"]
+                assert all(e["workspace"] == result["workspace"] for e in events)
+                log = call(INU, "session", "export", result["workspace"])
+                assert '"ask":"which label?"' in log and '"proposal":"tentative"' in log
+            check("two-way worker questions and coordinator revisions", workers=2)
+            bad = script("bad-coordinator", """echo '{"reply":"x","continue":true}'""")
+            call(INU, "run", "--local", "fixture", "--coordinator", bad, data=first, env=local, code=125)
+            call(INU, "swarm", "--harness", "/bin/cat", "--coordinator", coordinator, data=first, code=2)
+            call(INU, "swarm", "--local", "fixture", "--coordinator", "./untrusted", data=first, code=2)
+            check("invalid coordinator settings and ambiguous replies fail closed")
             log = "start:" + "犬" * 18000 + ":failed at line 372"
             (project / "build.txt").write_text(log)
             cfg = ("--local", GLIMMER, "--reasoning", "medium", "--json")
