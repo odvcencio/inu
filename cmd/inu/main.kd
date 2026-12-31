@@ -10,6 +10,7 @@ struct Config {
     mode: str,
     driver: str,
     peer: str,
+    coordinator: str,
     effort: str,
     backend: str,
     emit: bool,
@@ -61,6 +62,7 @@ func usage() uses /io/stdout:wo {
         Use --emit to print the Eusocia recipe without starting workers.
 
         --local uses chat completions on 127.0.0.1 (INU_PORT, default 11434).
+        --coordinator PATH calls a trusted host program with worker events.
         --peer IP:PORT sends --local requests to an explicit tailnet IPv4 peer.
         --reasoning auto|low|medium|high|xhigh enables local model reasoning.
         Auto uses medium for planning, review and failed commands.
@@ -169,14 +171,14 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
             return 0
         }
         if arg == "--version" {
-            println("inu 0.4.1")
+            println("inu 0.5.0")
             return 0
         }
         if arg == "doctor" {
             return doctor()
         }
         if arg == "info" {
-            println("inu 0.4.1   Cells tier 1   network none   tool budget off   session deadline off")
+            println("inu 0.5.0   Cells tier 1   network none   tool budget off   session deadline off")
             println("session root {}", stateDir())
             return 0
         }
@@ -244,7 +246,12 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
         }
         let v = os.argv(i)
         i += 1
-        if flag == "--verify" && (cfg.mode == "run" || cfg.mode == "resume" || cfg.mode == "prompt") && cfg.intent.len == 0 && cfg.verification.len == 0 {
+        if flag == "--coordinator" && cfg.coordinator.len == 0 && (cfg.mode == "swarm" || cfg.mode == "run" || cfg.mode == "resume") {
+            if !safePath(v) || !fs.exists(v) {
+                return failUsage("expected an absolute path to a trusted coordinator")
+            }
+            cfg.coordinator = v
+        } else if flag == "--verify" && (cfg.mode == "run" || cfg.mode == "resume" || cfg.mode == "prompt") && cfg.intent.len == 0 && cfg.verification.len == 0 {
             if v.len > 1600 {
                 return failUsage("verification command too long")
             }
@@ -295,6 +302,9 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
         } else {
             return failUsage("invalid or repeated option. See inu --help")
         }
+    }
+    if cfg.coordinator.len > 0 && cfg.backend != "--local" && cfg.backend != "--model" {
+        return failUsage("--coordinator requires --local or --model")
     }
     if cfg.effort.len > 0 && cfg.backend != "--local" {
         return failUsage("--reasoning requires --local MODEL")

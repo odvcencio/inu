@@ -186,6 +186,10 @@ func context(cfg: &Config, t: &Task, space: str) -> []u8 uses /fs:ro {
     if cfg.verification.len > 0 {
         field(&mut w, transcript[..], "verification", cfg.verification)
     }
+    if cfg.coordinator.len > 0 {
+        json.Key(&mut w, transcript[..], b"coordinator")
+        json.BoolVal(&mut w, transcript[..], true)
+    }
     if glimmer(cfg) {
         return localSteps(data[first + 1..], &mut w)
     }

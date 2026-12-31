@@ -50,12 +50,15 @@ func action(data: []u8, mut args: []mut str) -> i32 {
         return -1
     }
     let key = first.key.as_str()
-    if key == "\"final\"" && first.value[0] == 34 {
+    if (key == "\"final\"" || key == "\"ask\"") && first.value[0] == 34 {
         let out = json.UnescapeString(first.value, actionData[..]) ?? b""
         if text.TrimAscii(out).len == 0 {
             return -1
         }
         args[0] = out.as_str()
+        if key == "\"ask\"" {
+            return -2
+        }
         return 0
     }
     if key != "\"argv\"" {
@@ -96,6 +99,9 @@ func action(data: []u8, mut args: []mut str) -> i32 {
 
 // Persist the outcome before asking for another action.
 func loopTask(cfg: &Config, t: &Task, c: &Cell) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    if coordinate(cfg, t, c, "start", t.prompt, 0) < 0 {
+        return result(t, c.name, 125, b"inu: coordinator rejected start", cfg.report)
+    }
     var turn = 0u64
     while true {
         let payload = context(cfg, t, c.name)
@@ -123,11 +129,24 @@ func loopTask(cfg: &Config, t: &Task, c: &Cell) -> i32 uses /net:rw, /env:ro, /i
         }
         var args: [24]str
         let count = action(response[0..responseLen], args[..])
+        if count == -2 && cfg.coordinator.len > 0 {
+            if !saveMessage("ask", args[0]) || coordinate(cfg, t, c, "ask", args[0], 0) != 1 {
+                return result(t, c.name, 125, b"inu: coordinator did not answer worker question", cfg.report)
+            }
+            continue
+        }
         if count < 0 {
             return result(t, c.name, 2, b"inu: expected a single argv or final action\n", cfg.report)
         }
         let verifying = count == 0 && cfg.verification.len > 0
         if count == 0 && !verifying {
+            let decision = coordinate(cfg, t, c, "final", args[0], 0)
+            if decision < 0 {
+                return result(t, c.name, 125, b"inu: coordinator failed on proposed answer", cfg.report)
+            }
+            if decision > 0 {
+                continue
+            }
             if !saveMessage("final", args[0]) {
                 return failUsage("cannot save final answer")
             }
@@ -195,7 +214,17 @@ func loopTask(cfg: &Config, t: &Task, c: &Cell) -> i32 uses /net:rw, /env:ro, /i
             return failUsage("cannot record tool result")
         }
         fs.unlink(pending)
+        if !verifying && coordinate(cfg, t, c, "tool", cmd[0], status) < 0 {
+            return result(t, c.name, 125, b"inu: coordinator failed after tool", cfg.report)
+        }
         if verifying && status == 0 {
+            let decision = coordinate(cfg, t, c, "final", answer, 0)
+            if decision < 0 {
+                return result(t, c.name, 125, b"inu: coordinator failed on proposed answer", cfg.report)
+            }
+            if decision > 0 {
+                continue
+            }
             if !saveMessage("final", answer) {
                 return failUsage("cannot save final answer")
             }

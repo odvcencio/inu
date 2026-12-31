@@ -1,0 +1,81 @@
+pkg main
+
+import (
+    std.json
+    std.text
+)
+
+// Only the operator can select this host program. Worker content crosses
+// the boundary as JSON on stdin, never as arguments or executable text.
+var controlWire: [524288]u8
+
+var controlResponse: [65537]u8
+
+var controlText: [8193]u8
+
+// -1 rejects malformed responses, 0 accepts, a positive length delivers a new instruction.
+func coordinatorReply(data: []u8) -> i32 {
+    var it = json.NewObjIter(data) ?? json.ObjIter.{  }
+    if it.data.len == 0 {
+        return -1
+    }
+    let item = it.Next() ?? json.JsonEntry.{  }
+    if item.key.len == 0 || it.pos != data.len {
+        return -1
+    }
+    if item.key.as_str() == "\"continue\"" && item.value.as_str() == "true" {
+        return 0
+    }
+    if item.key.as_str() != "\"reply\"" || item.value.len < 2 || item.value[0] != 34 {
+        return -1
+    }
+    let msg = json.UnescapeString(item.value, controlText[..]) ?? b""
+    if msg.len > 8192 || text.TrimAscii(msg).len == 0 || !text.ValidUTF8(msg) {
+        return -1
+    }
+    return msg.len as i32
+}
+
+func coordinate(cfg: &Config, t: &Task, c: &Cell, kind: str, msg: str, status: i32) -> i32 uses /fs:rw, /proc:exec {
+    if cfg.coordinator.len == 0 {
+        return 0
+    }
+    var w = json.JsonInit(controlWire.len)
+    json.ObjBegin(&mut w, controlWire[..])
+    field(&mut w, controlWire[..], "name", t.name)
+    field(&mut w, controlWire[..], "workspace", c.name)
+    field(&mut w, controlWire[..], "event", kind)
+    field(&mut w, controlWire[..], "message", msg)
+    if kind == "tool" {
+        json.Key(&mut w, controlWire[..], b"exit_code")
+        json.I64Val(&mut w, controlWire[..], status as i64)
+    }
+    if kind != "start" && peakBatch > 0 {
+        json.Key(&mut w, controlWire[..], b"peak_batch")
+        json.U64Val(&mut w, controlWire[..], peakBatch)
+        json.Key(&mut w, controlWire[..], b"batched_steps")
+        json.U64Val(&mut w, controlWire[..], sharedSteps)
+    }
+    json.ObjEnd(&mut w, controlWire[..])
+    let wire = json.JsonText(&w, controlWire[..]) ?? b""
+    if wire.len == 0 {
+        return -1
+    }
+    var n = 0usize
+    var argv: [1]str
+    let rc = proc.run(cfg.coordinator, argv[..0], wire, controlResponse[..], &mut n, 0) ?? 125i32
+    if rc != 0 || n == 0 || n >= controlResponse.len {
+        return -1
+    }
+    let reply = coordinatorReply(text.TrimAscii(controlResponse[..n]))
+    if reply <= 0 {
+        return reply
+    }
+    if kind == "final" && !saveMessage("proposal", msg) {
+        return -1
+    }
+    if !saveMessage("user", controlText[..reply as usize].as_str()) {
+        return -1
+    }
+    return 1
+}
