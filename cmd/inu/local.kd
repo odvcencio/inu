@@ -37,24 +37,56 @@ func value(data: []u8, key: str) -> []u8 {
     return data[span.start..span.end]
 }
 
-// Only the supervisor talks to the operator's loopback inference server.
-// Task records and model replies have no control over the destination.
-func localDecision(model: str, history: []u8) -> bool uses /env:ro, /net:rw {
-    let port = os.env("INU_PORT") ?? "11434"
-    if port.len == 0 || port.len > 5 {
+// Accept canonical dotted decimal addresses in the tailnet range. Never
+// resolve a hostname or take a destination from a task or tool response.
+func validPeer(addr: str) -> bool {
+    let data = addr.bytes()
+    if data.len > 21 {
         return false
     }
-    for c in port.bytes() {
-        if c < 48 || c > 57 {
+    var start = 0usize
+    for i in 0..5 {
+        var end = start
+        while end < data.len && data[end] >= 48 && data[end] <= 57 {
+            end += 1
+        }
+        if end == start || (end > start + 1 && data[start] == 48) {
             return false
         }
+        let n = json.ReadU64(data[start..end]) ?? 65536u64
+        if i == 4 {
+            return end == data.len && n > 0 && n <= 65535
+        }
+        if n > 255 || (i == 0 && n != 100) || (i == 1 && (n < 64 || n > 127)) {
+            return false
+        }
+        if end == data.len || (i < 3 && data[end] != 46) || (i == 3 && data[end] != 58) {
+            return false
+        }
+        start = end + 1
     }
-    let number = json.ReadU64(port.bytes()) ?? 0u64
-    if number == 0 || number > 65535 {
-        return false
-    }
+    return false
+}
+
+func localDecision(model: str, peer: str, history: []u8) -> bool uses /env:ro, /net:rw {
     var addrBuf: [32]u8
-    let addr = concat("127.0.0.1:", port, addrBuf[..])
+    var addr = peer
+    if peer.len == 0 {
+        let port = os.env("INU_PORT") ?? "11434"
+        if port.len == 0 || port.len > 5 {
+            return false
+        }
+        for c in port.bytes() {
+            if c < 48 || c > 57 {
+                return false
+            }
+        }
+        let number = json.ReadU64(port.bytes()) ?? 0u64
+        if number == 0 || number > 65535 {
+            return false
+        }
+        addr = concat("127.0.0.1:", port, addrBuf[..])
+    }
     var w = json.JsonInit(chatBody.len)
     json.ObjBegin(&mut w, chatBody[..])
     field(&mut w, chatBody[..], "model", model)
@@ -68,6 +100,8 @@ func localDecision(model: str, history: []u8) -> bool uses /env:ro, /net:rw {
         In plan mode give an implementation and test plan. In review mode report issues with file, line, impact and fix.
         Both modes only allow ls, grep, head, tail, cat and wc. In execute mode implement the plan.
         Inspect AGENTS.md when present. Verify edits before reporting success. Do not commit.
+        Use project filenames exactly as supplied, relative to the current directory. Never guess a path.
+        If a file is missing, run /bin/ls -a and use the listing to locate it before giving up.
         Reply with exactly one JSON object, without Markdown. Choose one action per turn.
         To execute a program, use {"argv":["/bin/ls","-a"]} with an absolute executable path.
         Later user entries update the goal. Earlier steps may be omitted. Files persist between calls. Shell state does not.
@@ -80,7 +114,10 @@ func localDecision(model: str, history: []u8) -> bool uses /env:ro, /net:rw {
     if body.len == 0 {
         return false
     }
-    let reply = http.Do(addr, b"POST", b"/v1/chat/completions", b"Content-Type: application/json\r\n", body, chatReply[..], 3600000) ?? http.ClientResp.{  }
+    // The supervisor sends inference requests to loopback unless the
+    // operator supplies a peer. Keep model waits independent of the
+    // one-hour Cells tool limit. Kuda takes a signed millisecond count.
+    let reply = http.Do(addr, b"POST", b"/v1/chat/completions", b"Content-Type: application/json\r\n", body, chatReply[..], 2147483647) ?? http.ClientResp.{  }
     if reply.status != 200 {
         return false
     }
@@ -89,6 +126,12 @@ func localDecision(model: str, history: []u8) -> bool uses /env:ro, /net:rw {
         return false
     }
     let first = choices.Next() ?? b""
+    // A provider may truncate immediately after a syntactically complete
+    // object. Never run that prefix as if the model had finished the turn.
+    let reason = value(first, "finish_reason")
+    if choices.pos != choices.data.len || (reason.len > 0 && reason.as_str() != "\"stop\"") {
+        return false
+    }
     let content = value(value(first, "message"), "content")
     if content.len < 2 || content[0] != 34 {
         return false

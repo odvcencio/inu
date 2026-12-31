@@ -75,7 +75,7 @@ print('four checks passed')
                                 {"role":"user","content":json.dumps(history)}]}
             request = Request(endpoint, data=json.dumps(body).encode(), headers={"Content-Type":"application/json"})
             start = time.monotonic()
-            with client.open(request, timeout=120) as response:
+            with client.open(request, timeout=None) as response:
                 reply = json.load(response)
             action = reply["choices"][0]["message"]["content"].strip()
             emit(turn=turn+1, model=reply.get("model"), seconds=round(time.monotonic()-start, 2),

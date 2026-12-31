@@ -18,7 +18,14 @@ The echo harness returns the prompt verbatim. The JSON result includes the agent
 
 ## Run a coding task
 
-Start a local server that accepts non-streaming chat completions at `http://127.0.0.1:11434/v1/chat/completions`. Replace `my-model` with a model it serves. Set `INU_PORT` if it listens on a different port.
+Start a local server that accepts non-streaming chat completions at `http://127.0.0.1:11434/v1/chat/completions`. Replace `my-model` with a model it serves. Set INU_PORT if it listens on a different port.
+
+For a trusted Kuda Glimmer server on your tailnet, specify its address on the command line. Replace the sample IP with the server’s tailnet IPv4 address. Inu sends the prompt and tool history to that server. Cell commands stay offline. The same option works with swarm, plan, chat and resume.
+
+    inu assign birch -p 'Read the tests and summarize coverage.' |
+      inu run --local muse-glimmer-1.5-30b-nvfp4 --peer 100.64.0.1:8421 --progress
+
+Only addresses in 100.64.0.0/10 are accepted. Use a trusted route and restrict access to the server. The IP range alone does not authenticate a peer. Inu rejects incomplete or multiple choices before executing an action.
 
 ```sh
 inu --local my-model -p 'Find the CLI entry point and explain how it validates tasks.'
@@ -125,7 +132,7 @@ Inu 0.2.0 targets Linux. No session deadline, spend cap or tool count is imposed
 | `--timeout-ms N` | Request 1 to 3,600,000 ms per tool or adapter. The default is one hour, the Cells 0.8.0 shim ceiling. Cells may add shutdown time. |
 | `--worker-timeout-ms N` | Set a whole worker deadline in the emitted recipe. The default is explicit zero, which turns off the local worker deadline in the patched Eusocia build. |
 | `--progress` | Report session ID, model turns, tools and exit codes on stderr for individual runs. |
-| Model waits | Stdio waits for the controller. The local HTTP client allows an hour per network operation. Provider limits still apply. |
+| Model waits | Stdio waits for the controller. The HTTP client uses Kuda’s largest signed network wait per operation, about 24.9 days. The live harness has no model read deadline. Provider limits still apply. |
 | History | The model gets the original assignment and recent whole turns. After about 128 KiB of recent steps, `earlier_steps_omitted` marks a shortened context. Export the journal for older records. |
 
 Prompts accept up to 8 KiB of UTF-8. Batches accept 256 KiB and 32 assignments. A command holds 24 arguments including the executable and 1,800 argument bytes. Cells returns up to 64 KiB per command. Inu flags possibly truncated tool output and omits binary content. Keep adapter replies below 64 KiB. Inspect oversized results in smaller pieces.

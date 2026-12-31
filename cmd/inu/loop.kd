@@ -106,8 +106,8 @@ func loopTask(cfg: &Config, t: &Task, c: &Cell) -> i32 uses /net:rw, /env:ro, /i
             eprintln("inu: {} model turn {} ({} bytes)", c.name, turn + 1, payload.len)
         }
         if cfg.backend == "--local" {
-            if !localDecision(cfg.driver, payload) {
-                return result(t, c.name, 125, b"inu: local chat request failed or returned no message\n", cfg.report)
+            if !localDecision(cfg.driver, cfg.peer, payload) {
+                return result(t, c.name, 125, b"inu: chat request failed or returned an incomplete or ambiguous decision. Resume the session to retry\n", cfg.report)
             }
         } else if cfg.backend == "--stdio" {
             println("{}", payload.as_str())

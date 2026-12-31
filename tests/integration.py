@@ -56,7 +56,15 @@ class Chat(BaseHTTPRequestHandler):
             reply = {"final": history["steps"][-1]["output"]}
         else:
             reply = {"argv": ["/bin/cat", "input"]}
-        response = json.dumps({"choices": [{"message": {"content": json.dumps(reply)}}]}).encode()
+        choice = {"message": {"content": json.dumps(reply)}, "finish_reason": "stop"}
+        choices = [choice]
+        if history["prompt"] == "cut short":
+            choice["finish_reason"] = "length"
+        if history["prompt"] == "two choices":
+            choices.append(choice)
+        if history["prompt"] == "broken":
+            choice["message"]["content"] = '{"argv":["/bin/cat"'
+        response = json.dumps({"choices": choices}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(response)))
         self.end_headers()
@@ -189,10 +197,32 @@ fi""")
             answer = call(INU, "--local", "fixture", "-p", "read input", env=local)
             assert answer == "original\n" and len(Chat.requests) == 2
             check("scripted loopback chat", turns=len(Chat.requests), answer=answer)
+            # These replies fail at different boundaries. A provider length
+            # stop can leave valid JSON, multiple choices leave an ambiguous
+            # decision, and a broken message fails the action parser.
+            for scenario, status in (("cut short", 125), ("two choices", 125), ("broken", 2)):
+                before = len(Chat.requests)
+                result = json.loads(call(INU, "--local", "fixture", "--json", "-p", scenario,
+                                         env=local, code=status))
+                assert len(Chat.requests) == before + 1
+                log = call(INU, "session", "export", result["workspace"])
+                assert "/bin/cat" not in log and "original" not in log
+            check("truncated or ambiguous model action", tools_executed=0)
         finally:
             server.shutdown()
             thread.join()
 
+    for peer in ("example.test:8421", "100.63.1.1:1", "100.128.1.1:1", "100.64.1.256:2",
+                 "100.064.0.1:80", "100.64.0.1:0", "100.64.1.1:65536", "100.64.1.1:8/path",
+                 "100.64.1:80", "100.64.1.1:1\\n", "100.64.1.1:1:2"):
+        call(INU, "swarm", "--emit", "--local", "fixture", "--peer", peer, data=first, code=2)
+    peer = "100.64.0.1:8421"
+    call(INU, "run", "--stdio", "--peer", peer, data=first, code=2)
+    private = call(INU, "swarm", "--emit", "--local", "fixture", "--peer", peer, data=first + second)
+    assert private.count('"--peer", "100.64.0.1:8421"') == 2
+    (scratch / "private.eus").write_text(private)
+    call("eusocia","check",scratch / "private.eus")
+    check("explicit tailnet peer propagated to workers", workers=2)
     recipe = call(INU, "swarm", "--emit", data=first + second)
     assert "timeout = 0ms" in recipe
     custom = call(INU, "swarm", "--emit", "--worker-timeout-ms", "93000", data=first)
