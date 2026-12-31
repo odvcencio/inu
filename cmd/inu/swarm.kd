@@ -1,0 +1,139 @@
+pkg main
+
+import (
+    std.json
+    std.text
+    std.base64
+)
+
+var recipe: [1048576]u8
+
+var ticketBuf: [90000]u8
+
+var reportBuf: [16777216]u8
+
+func step(b: &mut text.StringBuilder, cfg: &Config, exe: str, t: &Task) -> bool {
+    let data = encodeTask(t, record[..])
+    let n = base64.Encode(data, ticketBuf[..]) ?? 0usize
+    if n == 0 {
+        return false
+    }
+    let flag = cfg.backend
+    if !b.Append("  exec \"") || !b.Append(t.name) || !b.Append("\" {\n") {
+        return false
+    }
+    if t.after.len > 0 {
+        if !b.Append("    after ") || !b.Append(t.after) || !b.Append("\n") {
+            return false
+        }
+    }
+    if !b.Append("    timeout = ") || !b.Append(cfg.workerTimeout) || !b.Append("ms\n") {
+        return false
+    }
+    if !(b.Append("    argv = [\"") && b.Append(exe) && b.Append("\", \"run\", \"--ticket\", \"") && b.Append(ticketBuf[0..n].as_str()) && b.Append("\", \"") && b.Append(flag) && b.Append("\", \"") && b.Append(cfg.driver)) {
+        return false
+    }
+    if cfg.maxArg.len > 0 && (!b.Append("\", \"--max-tool-calls\", \"") || !b.Append(cfg.maxArg)) {
+        return false
+    }
+    if !b.Append("\", \"--timeout-ms\", \"") || !b.Append(cfg.timeout) {
+        return false
+    }
+    return b.Append("\", \"--json\"]\n  }\n")
+}
+
+func swarm(cfg: &Config, data: []u8) -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    var exeBuf: [512]u8
+    let pathSize = fs.readlink("/proc/self/exe", exeBuf[..]) ?? 0usize
+    let exe = exeBuf[0..pathSize].as_str()
+    if !safePath(exe) {
+        return failUsage("cannot resolve inu executable")
+    }
+    var b = text.NewStringBuilder(recipe[..])
+    let _ = b.Append("swarm \"inu\" {\n  concurrency = 4\n")
+    var names: [32]str
+    var count = 0usize
+    var start = 0usize
+    while start < data.len {
+        var end = start
+        while end < data.len && data[end] != 10 {
+            end += 1
+        }
+        let line = text.TrimAscii(data[start..end])
+        let t = parseTask(line, decoded[start..end])
+        start = end + 1
+        if line.len == 0 {
+            continue
+        }
+        if !validTask(&t) || count >= names.len {
+            return failUsage("expected up to 32 valid assignments")
+        }
+        var ready = t.after.len == 0
+        for i in 0..count {
+            if t.name == names[i] {
+                return failUsage("duplicate agent name")
+            }
+            if t.after == names[i] {
+                ready = true
+            }
+        }
+        if !ready {
+            return failUsage("declare each dependency before its dependent")
+        }
+        names[count] = t.name
+        count += 1
+        if !step(&mut b, cfg, exe, &t) {
+            return failUsage("recipe too large")
+        }
+    }
+    if count == 0 || !b.Append("}\n") {
+        return failUsage("expected a nonempty swarm")
+    }
+    if cfg.emit {
+        print("{}", b.String())
+        return 0
+    }
+    var dirBuf: [512]u8
+    let dir = privateDir(dirBuf[..])
+    if dir.len == 0 {
+        return failUsage("cannot create a private recipe directory")
+    }
+    defer {
+        let _ = fs.rmdir(dir)
+    }
+    var pathBuf: [640]u8
+    let path = concat(dir, "/inu.eus", pathBuf[..])
+    defer {
+        fs.unlink(path)
+    }
+    let written = fs.write_file(path, b.Bytes()) ?? 0usize
+    if written != b.Len() {
+        return failUsage("cannot write recipe")
+    }
+    var args: [6]str
+    args[0] = "eusocia"
+    args[1] = "run"
+    args[2] = "--format"
+    args[3] = "json"
+    args[4] = "--no-cache"
+    args[5] = path
+    var n = 0usize
+    let rc = proc.run("/usr/bin/env", args[..], b"", reportBuf[..], &mut n, 0) ?? 125i32
+    if n >= reportBuf.len {
+        return failUsage("Eusocia output too large")
+    }
+    let report = reportBuf[0..n]
+    let ok = json.Field(report, b"succeeded") ?? json.JsonSpan.{  }
+    if ok.end == 0 {
+        eprintln("inu: invalid Eusocia response {}", report.as_str())
+        return 125
+    }
+    print("{}", report.as_str())
+    if rc != 0 {
+        return rc
+    }
+    if report[ok.start..ok.end].as_str() != "true" {
+        return 1
+    }
+    return 0
+}

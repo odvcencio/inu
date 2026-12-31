@@ -1,0 +1,80 @@
+pkg main
+
+import std.text
+
+func digitsOnly(s: str) -> bool {
+    if s.len == 0 || s.len > 19 {
+        return false
+    }
+    for b in s.bytes() {
+        if b < 48 || b > 57 {
+            return false
+        }
+    }
+    return true
+}
+
+// Limit planning and review to programs that inspect files. No arbitrary
+// shell, interpreter, or project executable is offered in these two modes.
+func inspectionOnly(exe: str) -> bool {
+    return exe == "/bin/cat" || exe == "/bin/ls" || exe == "/bin/grep" || exe == "/usr/bin/cat" || exe == "/usr/bin/ls" || exe == "/usr/bin/grep" || exe == "/usr/bin/head" || exe == "/usr/bin/tail" || exe == "/usr/bin/wc"
+}
+
+func doctor() -> i32 uses /proc:exec, /io/stderr:wo, /io/stdout:wo {
+    var args: [3]str
+    args[0] = "cells"
+    args[1] = "doctor"
+    args[2] = "--json"
+    let rc = invoke(args[..])
+    println("{}", response[0..responseLen].as_str())
+    if rc != 0 {
+        return rc
+    }
+    args[0] = "eusocia"
+    args[1] = "version"
+    let status = invoke(args[0..2])
+    println("{}", response[0..responseLen].as_str())
+    return status
+}
+
+func chat(cfg: &Config) -> i32 uses /proc:exec, /fs:rw, /net:rw, /env:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
+    var promptBuf: [8193]u8
+    var follow: [8193]u8
+    eprint("you> ")
+    let n = readLine(promptBuf[..])
+    if n == 0 {
+        return 0
+    }
+    let first = Task.{ name: "inu", prompt: promptBuf[0..n].as_str() }
+    if !validTask(&first) {
+        return failUsage("invalid prompt")
+    }
+    if first.prompt == "/quit" {
+        return 0
+    }
+    var next = *cfg
+    var rc = runTask(&next, &first)
+    while rc == 0 {
+        println("")
+        eprint("you> ")
+        let size = readLine(follow[..])
+        if size == 0 {
+            return 0
+        }
+        let msg = text.TrimAscii(follow[0..size]).as_str()
+        if msg == "/quit" {
+            return 0
+        }
+        if msg.len == 0 {
+            continue
+        }
+        if msg == "/session" {
+            eprintln("{}", activeSession)
+            continue
+        }
+        next.session = activeSession
+        next.followup = msg
+        rc = runTask(&next, &first)
+    }
+    return rc
+}

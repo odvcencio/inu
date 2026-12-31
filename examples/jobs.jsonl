@@ -1,0 +1,3 @@
+{"name":"birch","prompt":"Read the project instructions and summarize how to run tests."}
+{"name":"cedar","after":"birch","prompt":"Identify error handling gaps in the CLI."}
+{"name":"oak","prompt":"Review the CLI test coverage.","after":"birch"}

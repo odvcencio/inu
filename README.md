@@ -1,0 +1,145 @@
+# Inu (犬 · β&)
+
+Inu is a Kuda coding agent. Pipe in a task, drive a tool loop from your harness, or assign a batch to an Eusocia swarm. Each task gets a separate Cells workspace. Inu is Japanese for dog, paired here with β Andromedae.
+
+## Try it without a model
+
+On Linux, put Cells 0.8.0 and its shim on your path. Run these commands in a project directory. The first command assumes you are in the Inu checkout or extracted source archive.
+
+```sh
+mkdir -p dist
+kuda build -o dist/inu cmd/inu
+export PATH="$PWD/dist:$PATH"
+
+printf 'Read the CLI tests.\n' | inu assign birch | inu run --harness /bin/cat --json
+```
+
+The echo harness returns the prompt verbatim. The JSON result includes the agent name, Cells workspace, exit code and output. Keep the workspace name for review. Plain mode writes the output to stdout and the review command to stderr.
+
+## Run a coding task
+
+Start a local server that accepts non-streaming chat completions at `http://127.0.0.1:11434/v1/chat/completions`. Replace `my-model` with a model it serves. Set `INU_PORT` if it listens on a different port.
+
+```sh
+inu --local my-model -p 'Find the CLI entry point and explain how it validates tasks.'
+inu assign maple -p 'Add a regression test for an empty task and run it.' |
+  inu run --local my-model --json
+```
+
+The supervisor sends the prompt and previous tool results to that loopback endpoint. Choose a server you trust with the project data. Inu requests one JSON action at a time and executes each tool through Cells. A tool failure is visible to the model. A failed launch or invalid response leaves a session you can inspect and resume. Add `--verify 'python3 check.py'` to require a successful check before accepting a final answer. Inu runs this command inside the same cell, records its result and sends failures back to the model.
+
+## Keep working in the same cell
+
+```sh
+inu chat --local my-model --progress
+inu plan --local my-model -p 'Add a parser regression test.'
+inu session list
+inu session status SESSION
+inu execute SESSION --local my-model --verify 'python3 tests.py'
+inu resume SESSION --local my-model -p 'Explain the final diff.'
+inu session export SESSION > history.jsonl
+```
+
+Replace `SESSION` with the workspace ID from the relevant run. Use `/session` and `/quit` in plain chat. The commands `inu info` and `inu doctor` print defaults and dependency information.
+
+Planning and review accept `--local` or `--stdio` and allow only the listed inspection programs in `cmd/inu/operator.kd`. Pipe a diff into `inu review --local my-model` to supply review context. Running `execute` on a completed plan enables editing in its cell. Subsequent turns keep the execution mode and the saved verification command.
+
+On interruption, run `inu session status SESSION`, inspect `cells ws diff SESSION`, and read the exported log. If a tool may have changed files without recording a result, Inu requires `--ack-pending` on resume. Confirm the workspace state before acknowledging. Inu does not automatically replay the command.
+
+The journal lives beside Cells workspace metadata. It records prompts, tool arguments, output and answers. Keep that directory private and outside your checkout. Removing the workspace also removes the journal. A session can hold one active controller. Use the same Cells state directory when resuming.
+
+## Use a harness
+
+| Mode | Contract |
+| --- | --- |
+| `--harness /absolute/path` | Run one offline executable in Cells. It reads the raw prompt on stdin. The agent name is in `INU_AGENT`. Set `INU_HARNESS` to make this the default. |
+| `--model /absolute/path` | Run an offline decision adapter in Cells once per turn. It reads the history object and prints one action. |
+| `run --stdio` | Connect your own controller over newline-delimited JSON. It supplies the assignment and each action. Inu runs the tools. |
+| `--local MODEL` | Use the local chat server for decisions. The model name accepts letters, digits, period, slash, colon, underscore and hyphen. |
+
+Inu stages one executable up to 256 MiB and the current input in a private directory. Use a standalone binary or script with a system interpreter. Adjacent files and host provider credentials are not supplied to adapters. Cells combines the program's stdout and stderr, so an adapter should write only its reply.
+
+### Drive one conversation over pipes
+
+```sh
+{
+  inu assign cedar -p 'Check which files are here.'
+  printf '%s\n' '{"argv":["/bin/ls","-a"]}'
+  printf '%s\n' '{"final":"Directory listing captured."}'
+} | inu run --stdio
+```
+
+A live controller follows the same sequence.
+
+1. Write one assignment and a newline. Flush the pipe.
+2. Read a JSON line with `name`, `workspace`, `prompt` and `steps`. Tool steps record `argv`, `exit_code` and `output`. A follow-up can include prior `final`, `user` and `interrupted` records. Respect the optional `mode` field.
+3. Write exactly one action and a newline. Use `{"argv":["/bin/cat","README.md"]}` for a tool or `{"final":"answer"}` to finish. Flush the pipe.
+4. Repeat from step 2 until the line contains `workspace` and `exit_code`. Check the process exit status as well.
+
+For `inu resume SESSION --stdio`, skip step 1. The restored context arrives first. A verification failure also produces a new context line.
+
+The executable path must be absolute. Arguments go directly to Cells. A model can request a shell inside its cell. The current directory and files persist across turns. Shell variables and process state do not.
+
+## Schedule a swarm
+
+For long workers, use a build of Eusocia that honors explicit step timeouts. The original 0.11.0 local executor hardcoded a minute per subprocess. Rebuild with `kuda run build.kd -- build` and put that checkout's `dist` first on PATH. Check the resolved version with `inu doctor`. Inu also works with Eusocia 0.10.2.
+
+Run the following from the project you want the workers to inspect.
+
+```sh
+{
+  inu assign birch -p 'Map the public API.'
+  inu assign cedar --after birch -p 'Find the integration tests.'
+  inu assign oak --after birch -p 'Check the API examples against the implementation.'
+} | inu swarm --local my-model
+```
+
+To inspect a recipe before running it, use the bundled example in the Inu checkout.
+
+```sh
+inu swarm --harness /bin/cat --emit < examples/jobs.jsonl > jobs.eus
+eusocia check jobs.eus
+eusocia run --no-cache --format json jobs.eus
+```
+
+Each assignment has a unique `name`, a `prompt` and optionally one earlier name in `after`. Names start with a lowercase ASCII letter and contain up to 32 lowercase letters, digits or underscores. Inu validates the entire batch before dispatch. Eusocia schedules up to four workers at a time and returns its JSON run report. Each worker reports its own workspace. A dependency gates execution on success. It does not transfer edits or output between workspaces.
+
+Emitted recipes use absolute paths and contain reversible Base64 task data. Treat them, process arguments and Eusocia history as project data. Keep credentials out of prompts. Re-emit the recipe if an executable moves.
+
+## Review and keep changes
+
+Every tool and adapter uses `cells ws run --tier=1 --min-tier=1 --network=none`. Inu has no host fallback. The supervisor, external controller and Eusocia scheduler run outside Cells. Use trusted installations on your path and keep Cells state outside the project. Workers see project files, including any secrets stored there. Tier 1 shares the host kernel.
+
+1. Run `cells ws diff WORKSPACE` to review changed paths. Substitute the workspace from the result.
+2. Inspect specific files with `cells ws run --tier=1 --min-tier=1 --network=none WORKSPACE -- /bin/cat FILE`.
+3. If you want to merge the edits, check the base for concurrent changes and run `cells ws apply WORKSPACE`. Inu never applies changes automatically.
+4. Run `cells ws rm WORKSPACE` when you no longer need its edits. Workspaces persist even after a failed run.
+
+## Limits and verification
+
+Inu 0.2.0 targets Linux. No session deadline, spend cap or tool count is imposed by default.
+
+| Control | Behavior |
+| --- | --- |
+| `--max-tool-calls N` | Pause before action N+1. Verification counts as an action. Zero disables the limit. A resumed invocation has its own allowance. |
+| `--timeout-ms N` | Request 1 to 3,600,000 ms per tool or adapter. The default is one hour, the Cells 0.8.0 shim ceiling. Cells may add shutdown time. |
+| `--worker-timeout-ms N` | Set a whole worker deadline in the emitted recipe. The default is explicit zero, which turns off the local worker deadline in the patched Eusocia build. |
+| `--progress` | Report session ID, model turns, tools and exit codes on stderr for individual runs. |
+| Model waits | Stdio waits for the controller. The local HTTP client allows an hour per network operation. Provider limits still apply. |
+| History | The model gets the original assignment and recent whole turns. After about 128 KiB of recent steps, `earlier_steps_omitted` marks a shortened context. Export the journal for older records. |
+
+Prompts accept up to 8 KiB of UTF-8. Batches accept 256 KiB and 32 assignments. A command holds 24 arguments including the executable and 1,800 argument bytes. Cells returns up to 64 KiB per command. Inu flags possibly truncated tool output and omits binary content. Keep adapter replies below 64 KiB. Inspect oversized results in smaller pieces.
+
+Build with Kuda 0.21.0. To run the integration checks, use Python 3 with Linux Tier 1 Cells, Eusocia and permission to bind a loopback test socket.
+
+```sh
+kuda check cmd/inu
+kuda lint cmd/inu
+python3 tests/integration.py
+```
+
+The integration checks use real Cells and Eusocia processes with scripted decisions. They cover session recovery after a forced stop, lock contention, context rollover, verification, chat, dependency failures and isolation of edits. Run `python3 tests/long_wait.py` to exercise a silent 126-second local model turn.
+
+To exercise an actual model, use `python3 tests/live.py --model MODEL` with a compatible chat server. The test defaults to loopback and accepts an explicit tailnet IPv4 address and port. It sends a synthetic two-file exercise and the resulting tool observations to the selected server. The test controller sets its own finite limits, then checks the changed function on a held-out input. It requires Python 3 in Cells.
+
+Inu implements the CLI workflow. Buckley's rich TUI, browser control, editor protocols, provider routing, full tool catalog, Git commands and plugin system are still separate.

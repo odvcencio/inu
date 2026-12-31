@@ -1,0 +1,285 @@
+pkg main
+
+import (
+    std.json
+    std.text
+)
+
+struct Cell {
+    name: str,
+    dir: str,
+    adapter: str,
+    request: str,
+    agent: str,
+    timeout: str,
+}
+
+var activeBuf: [64]u8
+
+var activeSession: str
+
+var clipped: bool
+
+var response: [65537]u8
+
+var responseLen: usize
+
+var receipt: [524288]u8
+
+// Paths also appear as literal argv strings in Eusocia recipes.
+func safePath(s: str) -> bool {
+    if s.len < 2 || s.len > 384 || s.bytes()[0] != 47 {
+        return false
+    }
+    for c in s.bytes() {
+        if c < 32 || c == 34 || c == 36 || c == 92 || c == 96 {
+            return false
+        }
+    }
+    return text.ValidUTF8(s.bytes())
+}
+
+func concat(a: str, b: str, mut buf: []mut u8) -> str {
+    var w = text.NewStringBuilder(buf)
+    if !w.Append(a) || !w.Append(b) {
+        return ""
+    }
+    return w.String()
+}
+
+func privateDir(mut buf: []mut u8) -> str uses /proc:exec {
+    var args: [3]str
+    args[0] = "-d"
+    args[1] = "-t"
+    args[2] = "inuXXXXXXXXXXXX"
+    var n = 0usize
+    let rc = proc.run("/usr/bin/mktemp", args[..], b"", buf, &mut n, 5000) ?? -1i32
+    if rc != 0 || n >= buf.len {
+        return ""
+    }
+    return text.TrimAscii(buf[0..n]).as_str()
+}
+
+// Cells 0.8 grants directory reads. Expose just the adapter and this turn's
+// input, never the host directory that contains the original executable.
+func stageDriver(path: str, dst: str) -> bool uses /fs:rw {
+    let mode = fs.mode(path) ?? 0usize
+    if (mode & 0o111) == 0 {
+        return false
+    }
+    let data = fs.mmap_ro(path)
+    if data.err != 0 {
+        return false
+    }
+    defer fs.munmap(data.val)
+    if data.val.len == 0 || data.val.len > 268435456 {
+        return false
+    }
+    let n = fs.write_file(dst, data.val) ?? 0usize
+    return n == data.val.len && fs.chmod(dst, 0o500).err == 0
+}
+
+func invoke(args: []str) -> i32 uses /proc:exec, /io/stderr:wo {
+    responseLen = 0
+    let r = proc.run("/usr/bin/env", args, b"", response[..], &mut responseLen, 3610000)
+    clipped = responseLen >= 65536
+    if r.err != 0 {
+        eprintln("inu: Cells invocation failed")
+        responseLen = 0
+        return 125
+    }
+    return r.val
+}
+
+// Every turn, including model-selected commands, enters this same workspace.
+// No command can replace the policy flags. The only shell fragment is fixed.
+func execute(c: &Cell, command: []str) -> i32 uses /proc:exec, /io/stderr:wo {
+    var a: [48]str
+    a[0] = "cells"
+    a[1] = "ws"
+    a[2] = "run"
+    a[3] = "--tier=1"
+    a[4] = "--min-tier=1"
+    a[5] = "--network=none"
+    a[6] = "--timeout"
+    a[7] = c.timeout
+    a[8] = "--env"
+    a[9] = c.agent
+    var n = 10usize
+    if command.len == 0 {
+        a[n] = "--ro"
+        a[n + 1] = c.dir
+        n += 2
+    }
+    a[n] = c.name
+    a[n + 1] = "--"
+    n += 2
+    if command.len == 0 {
+        a[n] = "/bin/sh"
+        a[n + 1] = "-c"
+        a[n + 2] = "exec \"$1\" < \"$2\""
+        a[n + 3] = "inu"
+        a[n + 4] = c.adapter
+        a[n + 5] = c.request
+        n += 6
+    } else {
+        for arg in command {
+            a[n] = arg
+            n += 1
+        }
+    }
+    return invoke(a[0..n])
+}
+
+func drive(c: &Cell, payload: []u8) -> i32 uses /fs:rw, /proc:exec, /io/stderr:wo {
+    let size = fs.write_file(c.request, payload)
+    if size.err != 0 || size.val != payload.len {
+        eprintln("inu: cannot write adapter input")
+        return 125
+    }
+    var empty: [1]str
+    let rc = execute(c, empty[0..0])
+    if clipped {
+        eprintln("inu: adapter reply reached the 64 KiB Cells limit")
+        responseLen = 0
+        return 125
+    }
+    return rc
+}
+
+func result(t: &Task, space: str, rc: i32, data: []u8, report: bool) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw {
+    if report {
+        var w = json.JsonInit(receipt.len)
+        json.ObjBegin(&mut w, receipt[..])
+        field(&mut w, receipt[..], "name", t.name)
+        field(&mut w, receipt[..], "workspace", space)
+        json.Key(&mut w, receipt[..], b"exit_code")
+        json.I64Val(&mut w, receipt[..], rc as i64)
+        field(&mut w, receipt[..], "output", data.as_str())
+        json.ObjEnd(&mut w, receipt[..])
+        let line = json.JsonText(&w, receipt[..]) ?? b""
+        if line.len == 0 {
+            return failUsage("cannot encode result as UTF-8 JSON")
+        }
+        println("{}", line.as_str())
+    } else {
+        let fd = if rc == 0 {
+            1i32
+        } else {
+            2i32
+        }
+        var pos = 0usize
+        while pos < data.len {
+            let n = fs.write_fd(fd, data[pos..data.len]) ?? 0usize
+            if n == 0 {
+                return 125
+            }
+            pos += n
+        }
+    }
+    return rc
+}
+
+func runTask(cfg: &Config, t: &Task) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    var dirBuf: [512]u8
+    let dir = privateDir(dirBuf[..])
+    if dir.len == 0 {
+        return failUsage("cannot create a private input directory")
+    }
+    defer {
+        let _ = fs.rmdir(dir)
+    }
+    if dir.len < 16 || !safePath(dir) {
+        return failUsage("use a short absolute TMPDIR")
+    }
+    var exeBuf: [512]u8
+    var reqBuf: [512]u8
+    var envBuf: [64]u8
+    var nameBuf: [64]u8
+    let suffix = dir.bytes()[dir.len - 15..dir.len].as_str()
+    let space = if cfg.session.len > 0 {
+        cfg.session
+    } else {
+        concat(suffix, t.name, nameBuf[..])
+    }
+    activeSession = concat("", space, activeBuf[..])
+    let c = Cell.{ name: space, timeout: cfg.timeout, dir: dir, adapter: concat(dir, "/adapter", exeBuf[..]), request: concat(dir, "/request", reqBuf[..]), agent: concat("INU_AGENT=", t.name, envBuf[..]) }
+    defer {
+        fs.unlink(c.request)
+        fs.unlink(c.adapter)
+    }
+    let external = cfg.backend == "--stdio" || cfg.backend == "--local"
+    if !external && !stageDriver(cfg.driver, c.adapter) {
+        return failUsage("cannot stage executable adapter")
+    }
+    var cwdBuf: [512]u8
+    let cwd = proc.cell_here(cwdBuf[..])
+    if cwd.len == 0 || cwd.len >= 480 || cwd == "/" {
+        return failUsage("use a project directory with a shorter path")
+    }
+    if cfg.session.len == 0 {
+        var a: [5]str
+        a[0] = "cells"
+        a[1] = "ws"
+        a[2] = "create"
+        a[3] = space
+        a[4] = cwd
+        let created = invoke(a[..])
+        if created != 0 {
+            eprintln("inu: cannot create Cells workspace {}", response[0..responseLen].as_str())
+            return created
+        }
+    }
+    if !sessionPaths(space) || !acquire() {
+        return failUsage("session is busy or unavailable")
+    }
+    defer {
+        fs.unlink(lockPath)
+    }
+    if fs.exists(pending) && !cfg.ack {
+        return failUsage("tool outcome uncertain. Inspect cells ws diff and session export, then resume with --ack-pending")
+    }
+    var active = *cfg
+    if !restorePolicy(&mut active) {
+        return failUsage("check session mode, completed plan and saved verification command. Plan and review require --local or --stdio")
+    }
+    if cfg.session.len == 0 {
+        if !saveLine(encodeTask(t, record[..])) {
+            return failUsage("cannot save assignment")
+        }
+    } else {
+        if fs.exists(pending) {
+            if !saveMessage("interrupted", "Prior tool outcome unknown. Inspect workspace before retrying.") {
+                return 125
+            }
+            fs.unlink(pending)
+        }
+        if cfg.followup.len > 0 && !saveMessage("user", cfg.followup) {
+            return failUsage("cannot save follow-up")
+        }
+    }
+    if cfg.progress {
+        eprintln("inu: session {}", space)
+    }
+    if !cfg.report {
+        eprintln("inu: inspect changes with cells ws diff {}", space)
+    }
+    if external {
+        var probe: [1]str
+        probe[0] = "/bin/true"
+        let rc = execute(&c, probe[..])
+        if rc != 0 {
+            return result(t, space, rc, response[0..responseLen], cfg.report)
+        }
+    }
+    if cfg.backend != "--harness" {
+        return loopTask(&active, t, &c)
+    }
+    let rc = drive(&c, t.prompt.bytes())
+    if rc == 0 && text.ValidUTF8(response[0..responseLen]) {
+        if !saveMessage("final", response[0..responseLen].as_str()) {
+            return failUsage("cannot save answer")
+        }
+    }
+    return result(t, space, rc, response[0..responseLen], cfg.report)
+}

@@ -1,0 +1,365 @@
+pkg main
+
+import (
+    std.base64
+    std.json
+    std.text
+)
+
+struct Config {
+    mode: str,
+    driver: str,
+    backend: str,
+    emit: bool,
+    report: bool,
+    ticket: str,
+    progress: bool,
+    maxTools: u64,
+    maxArg: str,
+    timeout: str,
+    workerTimeout: str,
+    session: str,
+    followup: str,
+    ack: bool,
+    intent: str,
+    verification: str,
+    implementation: bool,
+}
+
+struct Task {
+    name: str,
+    prompt: str,
+    after: str,
+}
+
+var input: [262145]u8
+
+var decoded: [262145]u8
+
+var record: [65536]u8
+
+func usage() uses /io/stdout:wo {
+    println("""
+        Inu (β&)   A Kuda coding agent for Cells and Eusocia
+
+        inu [-p TEXT] [--local MODEL | --harness PATH | --model PATH] [--json]
+        inu assign NAME [-p TEXT] [--after NAME]
+        inu run [--local MODEL | --harness PATH | --model PATH] [--json]
+        inu run --stdio
+        inu chat [--local MODEL | --model PATH]
+        inu plan|review -p TEXT [--local MODEL | --stdio]
+        inu execute ID [--local MODEL | --model PATH | --stdio]
+        inu resume ID [-p FOLLOWUP] [--local MODEL | --model PATH | --stdio]
+        inu session list | session status ID | session export ID
+        inu doctor | info
+        inu swarm [--local MODEL | --harness PATH | --model PATH] [--emit]
+
+        Omit -p to read a prompt from stdin. Assign writes one JSON line.
+        Run reads one assignment. Swarm reads a batch of assignments.
+        Use --emit to print the Eusocia recipe without starting workers.
+
+        --local uses chat completions on 127.0.0.1 (INU_PORT, default 11434).
+        --harness accepts an executable that reads a prompt on stdin.
+        --model accepts a JSON decision adapter for the native tool loop.
+        Both run in a new offline Cells workspace. Use absolute paths.
+        --stdio reads an assignment followed by JSON actions from stdin.
+        INU_HARNESS supplies the default harness.
+        --progress reports model turns and tool exits to stderr.
+        --max-tool-calls N pauses before another tool. Zero means no cap.
+        --timeout-ms N sets the Cells timeout per invocation (default 3600000).
+        --worker-timeout-ms N sets the swarm worker deadline (default 0, off).
+        --verify COMMAND requires a successful check inside the cell before finishing.
+        --ack-pending resumes after inspecting a tool with an unknown outcome.
+        """)
+}
+
+func failUsage(message: str) -> i32 uses /io/stderr:wo {
+    eprintln("inu: {}", message)
+    return 2
+}
+
+func validName(s: str) -> bool {
+    if s.len == 0 || s.len > 32 {
+        return false
+    }
+    for i in 0..s.len {
+        let c = s.bytes()[i]
+        if c >= 97 && c <= 122 {
+            continue
+        }
+        if i > 0 && ((c >= 48 && c <= 57) || c == 95) {
+            continue
+        }
+        return false
+    }
+    return true
+}
+
+func validTask(t: &Task) -> bool {
+    return validName(t.name) && (t.after.len == 0 || (validName(t.after) && t.name != t.after)) && t.prompt.len <= 8192 && text.TrimAscii(t.prompt.bytes()).len > 0 && text.ValidUTF8(t.prompt.bytes())
+}
+
+func field(w: &mut json.JsonBuf, mut buf: []mut u8, name: str, val: str) {
+    json.Key(w, buf, name.bytes())
+    json.StrVal(w, buf, val.bytes())
+}
+
+func encodeTask(t: &Task, mut buf: []mut u8) -> []u8 {
+    var w = json.JsonInit(buf.len)
+    json.ObjBegin(&mut w, buf)
+    field(&mut w, buf, "name", t.name)
+    field(&mut w, buf, "prompt", t.prompt)
+    if t.after.len > 0 {
+        field(&mut w, buf, "after", t.after)
+    }
+    json.ObjEnd(&mut w, buf)
+    return json.JsonText(&w, buf) ?? b""
+}
+
+// Consume the whole object. Assignments cannot supply executable paths or policy.
+func parseTask(line: []u8, mut storage: []mut u8) -> Task {
+    var bad = Task.{  }
+    var t = Task.{  }
+    var it = json.NewObjIter(line) ?? json.ObjIter.{  }
+    if it.data.len == 0 {
+        return bad
+    }
+    var n = 0usize
+    while it.pos < it.data.len {
+        let entry = it.Next() ?? json.JsonEntry.{  }
+        if entry.key.len == 0 {
+            return bad
+        }
+        if entry.value.len < 2 || entry.value[0] != 34 {
+            return bad
+        }
+        let v = json.UnescapeString(entry.value, storage[n..storage.len]) ?? b""
+        if v.len == 0 {
+            return bad
+        }
+        n += v.len
+        let key = entry.key.as_str()
+        if key == "\"name\"" && t.name.len == 0 {
+            t.name = v.as_str()
+        } else if key == "\"prompt\"" && t.prompt.len == 0 {
+            t.prompt = v.as_str()
+        } else if key == "\"after\"" && t.after.len == 0 {
+            t.after = v.as_str()
+        } else {
+            return bad
+        }
+    }
+    return t
+}
+
+func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /proc:exec, /fs:rw, /env:ro {
+    let argc = os.argc()
+    var i = 1usize
+    var cfg = Config.{ mode: "prompt", backend: "--harness", timeout: "3600000", workerTimeout: "0" }
+    var t = Task.{ name: "inu" }
+    if i < argc {
+        let arg = os.argv(i)
+        if arg == "--help" || arg == "help" || arg == "-h" {
+            usage()
+            return 0
+        }
+        if arg == "--version" {
+            println("inu 0.2.0")
+            return 0
+        }
+        if arg == "doctor" {
+            return doctor()
+        }
+        if arg == "info" {
+            println("inu 0.2.0   Cells tier 1   network none   tool budget off   session deadline off")
+            println("session root {}", stateDir())
+            return 0
+        }
+        if arg == "chat" || arg == "--plain" {
+            cfg.mode = "chat"
+            i += 1
+        }
+        if arg == "session" {
+            return sessions(argc)
+        }
+        if arg == "resume" || arg == "execute" {
+            if argc < 3 {
+                return failUsage("expected a session ID")
+            }
+            cfg.mode = "resume"
+            cfg.session = os.argv(2)
+            i = 3
+            if arg == "execute" {
+                cfg.implementation = true
+                cfg.followup = "Implement the saved plan and verify the changes."
+            }
+        }
+        if arg == "plan" || arg == "review" {
+            cfg.intent = arg
+            i += 1
+        }
+        if arg == "run" || arg == "swarm" || arg == "assign" {
+            cfg.mode = arg
+            i += 1
+        }
+        if arg == "assign" {
+            if i >= argc {
+                return failUsage("expected an agent name")
+            }
+            t.name = os.argv(i)
+            i += 1
+        }
+    }
+    while i < argc {
+        let flag = os.argv(i)
+        i += 1
+        if flag == "--progress" && cfg.mode != "assign" {
+            cfg.progress = true
+            continue
+        }
+        if flag == "--ack-pending" && cfg.mode == "resume" {
+            cfg.ack = true
+            continue
+        }
+        if flag == "--stdio" && (cfg.mode == "run" || cfg.mode == "resume" || cfg.intent.len > 0) && cfg.driver.len == 0 && cfg.ticket.len == 0 {
+            cfg.backend = "--stdio"
+            cfg.report = true
+            continue
+        }
+        if flag == "--emit" && cfg.mode == "swarm" {
+            cfg.emit = true
+            continue
+        }
+        if flag == "--json" && cfg.mode != "assign" && cfg.mode != "swarm" {
+            cfg.report = true
+            continue
+        }
+        if i >= argc || os.argv(i).len == 0 {
+            return failUsage("unknown or incomplete option. See inu --help")
+        }
+        let v = os.argv(i)
+        i += 1
+        if flag == "--verify" && (cfg.mode == "run" || cfg.mode == "resume" || cfg.mode == "prompt") && cfg.intent.len == 0 && cfg.verification.len == 0 {
+            if v.len > 1600 {
+                return failUsage("verification command too long")
+            }
+            cfg.verification = v
+        } else if flag == "--max-tool-calls" && cfg.mode != "assign" {
+            let k = json.ReadU64(v.bytes()) ?? 0u64
+            if !digitsOnly(v) || (k == 0 && v != "0") {
+                return failUsage("expected a nonnegative tool limit")
+            }
+            cfg.maxTools = k
+            cfg.maxArg = v
+        } else if flag == "--worker-timeout-ms" && cfg.mode == "swarm" {
+            let k = json.ReadU64(v.bytes()) ?? 0u64
+            if !digitsOnly(v) || k > 2147483647 || (k == 0 && v != "0") {
+                return failUsage("expected a worker deadline from 0 to 2147483647 ms")
+            }
+            cfg.workerTimeout = v
+        } else if flag == "--timeout-ms" && cfg.mode != "assign" {
+            let k = json.ReadU64(v.bytes()) ?? 0u64
+            if !digitsOnly(v) || k == 0 || k > 3600000 {
+                return failUsage("expected 1 to 3600000 milliseconds per Cells invocation")
+            }
+            cfg.timeout = v
+        } else if flag == "-p" && cfg.mode == "resume" && cfg.followup.len == 0 {
+            if v.len > 8192 || text.TrimAscii(v.bytes()).len == 0 {
+                return failUsage("invalid follow-up prompt")
+            }
+            cfg.followup = v
+        } else if flag == "--after" && cfg.mode == "assign" && t.after.len == 0 {
+            t.after = v
+        } else if flag == "-p" && (cfg.mode == "assign" || cfg.mode == "prompt") && t.prompt.len == 0 {
+            t.prompt = v
+        } else if flag == "--ticket" && cfg.backend != "--stdio" && cfg.mode == "run" && cfg.ticket.len == 0 {
+            cfg.ticket = v
+        } else if (flag == "--harness" || flag == "--model" || flag == "--local") && cfg.backend != "--stdio" && cfg.mode != "assign" && cfg.driver.len == 0 {
+            cfg.driver = v
+            cfg.backend = flag
+        } else {
+            return failUsage("invalid or repeated option. See inu --help")
+        }
+    }
+    if cfg.mode == "swarm" && cfg.progress {
+        return failUsage("use Eusocia run history for swarm progress")
+    }
+    if cfg.backend == "--harness" && (cfg.mode == "chat" || cfg.mode == "resume" || cfg.intent.len > 0 || cfg.verification.len > 0 || cfg.maxArg.len > 0) {
+        return failUsage("choose --stdio, --model PATH or --local MODEL for the tool loop")
+    }
+    if cfg.backend == "--local" {
+        if !validModel(cfg.driver) {
+            return failUsage("invalid local model name")
+        }
+    } else if cfg.mode != "assign" && cfg.backend != "--stdio" {
+        if cfg.driver.len == 0 {
+            cfg.driver = os.env("INU_HARNESS") ?? ""
+        }
+        if !safePath(cfg.driver) || !fs.exists(cfg.driver) {
+            return failUsage("set --local MODEL, --harness PATH or --model PATH")
+        }
+    }
+    if cfg.mode == "chat" {
+        return chat(&cfg)
+    }
+    if cfg.mode == "resume" {
+        t = savedTask(cfg.session)
+        if !validTask(&t) {
+            return failUsage("session not found or unreadable")
+        }
+        return runTask(&cfg, &t)
+    }
+    if cfg.intent.len > 0 && cfg.backend == "--stdio" && t.prompt.len == 0 {
+        return failUsage("provide -p TEXT with --stdio")
+    }
+    var n = 0usize
+    if cfg.backend == "--stdio" && cfg.mode == "run" {
+        n = readLine(input[..])
+        if n == 0 {
+            return failUsage("expected an assignment on the first line")
+        }
+    } else if cfg.ticket.len > 0 {
+        n = base64.Decode(cfg.ticket.bytes(), input[..]) ?? 0usize
+        if n == 0 {
+            return failUsage("invalid ticket")
+        }
+    } else if t.prompt.len == 0 {
+        while n < input.len {
+            let r = io.read_stdin_some(input[n..input.len])
+            if r.err != 0 {
+                return failUsage("cannot read stdin")
+            }
+            if r.val == 0 {
+                break
+            }
+            n += r.val
+        }
+        if n == input.len {
+            return failUsage("input exceeds 256 KiB")
+        }
+    }
+    let data = input[0..n]
+    if cfg.mode == "swarm" {
+        return swarm(&cfg, data)
+    }
+    if cfg.mode == "run" {
+        t = parseTask(data, decoded[..])
+        if t.after.len > 0 && cfg.ticket.len == 0 {
+            return failUsage("use swarm for dependencies")
+        }
+    } else if t.prompt.len == 0 {
+        t.prompt = data.as_str()
+    }
+    if !validTask(&t) {
+        return failUsage("expected a valid assignment and a UTF-8 prompt up to 8192 bytes")
+    }
+    if cfg.mode == "assign" {
+        let line = encodeTask(&t, record[..])
+        if line.len == 0 {
+            return failUsage("cannot encode task")
+        }
+        println("{}", line.as_str())
+        return 0
+    }
+    return runTask(&cfg, &t)
+}

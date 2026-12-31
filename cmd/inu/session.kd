@@ -1,0 +1,317 @@
+pkg main
+
+import (
+    std.json
+    std.text
+    std.fs as stdfs
+)
+
+// Keep the journal beside the Cells metadata, outside the mounted overlay.
+// Removing the workspace also clears its journal.
+var stateBuf: [640]u8
+
+var folderBuf: [768]u8
+
+var logBuf: [800]u8
+
+var lockBuf: [800]u8
+
+var pendingBuf: [800]u8
+
+var modeBuf: [800]u8
+
+var verifyBuf: [800]u8
+
+var verifySaved: [1601]u8
+
+var modeSaved: [32]u8
+
+var modePath: str
+
+var verifyPath: str
+
+var journal: str
+
+var lockPath: str
+
+var pending: str
+
+var historyHeader: [65536]u8
+
+var original: [65536]u8
+
+var event: [524288]u8
+
+func stateDir() -> str uses /env:ro {
+    let state = os.env("CELLS_STATE_DIR") ?? ""
+    if state.len > 0 {
+        return state
+    }
+    let home = os.env("HOME") ?? ""
+    if home.len == 0 {
+        return "/tmp/cells-workspaces"
+    }
+    return concat(home, "/.cells/workspaces", stateBuf[..])
+}
+
+func validSpace(space: str) -> bool {
+    if space.len < 16 || space.len > 47 || !str.starts_with(space, "inu") {
+        return false
+    }
+    for c in space.bytes() {
+        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 {
+            continue
+        }
+        return false
+    }
+    return true
+}
+
+func sessionPaths(space: str) -> bool uses /env:ro {
+    let state = stateDir()
+    if !validSpace(space) || state.len == 0 || state.len > 500 {
+        return false
+    }
+    var b = text.NewStringBuilder(folderBuf[..])
+    if !b.Append(state) || !b.Append("/") || !b.Append(space) {
+        return false
+    }
+    journal = concat(b.String(), "/inu.jsonl", logBuf[..])
+    lockPath = concat(b.String(), "/inu.owner", lockBuf[..])
+    modePath = concat(b.String(), "/inu.mode", modeBuf[..])
+    verifyPath = concat(b.String(), "/inu.verify", verifyBuf[..])
+    pending = concat(b.String(), "/inu.pending", pendingBuf[..])
+    return true
+}
+
+func acquire() -> bool uses /fs:rw, /proc:exec {
+    if fs.exists(lockPath) {
+        var old: [32]u8
+        let pid = stdfs.ReadTrimmed(lockPath, old[..]) ?? b""
+        var p: [64]u8
+        if pid.len == 0 || fs.exists(concat("/proc/", pid.as_str(), p[..])) {
+            return false
+        }
+        fs.unlink(lockPath)
+    }
+    let fd = fs.open_excl(lockPath, 384) ?? -1i32
+    if fd < 0 {
+        return false
+    }
+    defer fs.close(fd)
+    var digits: [32]u8
+    let n = (text.FormatU64(os.pid() as u64, digits[..]) ?? b"").len
+    if (fs.write_fd(fd, digits[0..n]) ?? 0usize) != n {
+        fs.unlink(lockPath)
+        return false
+    }
+    return true
+}
+
+func saveLine(line: []u8) -> bool uses /fs:rw {
+    if line.len == 0 {
+        return false
+    }
+    let fd = fs.open_append(journal) ?? -1i32
+    if fd < 0 {
+        return false
+    }
+    defer fs.close(fd)
+    return (fs.append(fd, line) ?? 0usize) == line.len && (fs.append(fd, b"\n") ?? 0usize) == 1 && fs.fsync(fd).err == 0
+}
+
+func saveMessage(key: str, msg: str) -> bool uses /fs:rw {
+    var w = json.JsonInit(event.len)
+    json.ObjBegin(&mut w, event[..])
+    field(&mut w, event[..], key, msg)
+    json.ObjEnd(&mut w, event[..])
+    return saveLine(json.JsonText(&w, event[..]) ?? b"")
+}
+
+func savedTask(space: str) -> Task uses /env:ro, /fs:ro {
+    if !sessionPaths(space) {
+        return Task.{  }
+    }
+    let fd = fs.open_ro(journal) ?? -1i32
+    if fd < 0 {
+        return Task.{  }
+    }
+    defer fs.close(fd)
+    let n = fs.pread(fd, 0u64, historyHeader[..]) ?? 0usize
+    for i in 0..n {
+        if historyHeader[i] == 10 {
+            return parseTask(historyHeader[0..i], original[..])
+        }
+    }
+    return Task.{  }
+}
+
+// Retain the assignment and a suffix of complete turns in the context.
+// Keep the full transcript on disk, including turns omitted from this window.
+func context(cfg: &Config, t: &Task, space: str) -> []u8 uses /fs:ro {
+    let map = fs.mmap_ro(journal)
+    if map.err != 0 {
+        return b""
+    }
+    defer fs.munmap(map.val)
+    let data = map.val
+    if data.len == 0 || data[data.len - 1] != 10 {
+        return b""
+    }
+    var start = data.len - 1
+    while start > 0 {
+        start -= 1
+        if data[start] == 10 && data.len - start > 131072 {
+            break
+        }
+    }
+    while start < data.len && data[start] != 10 {
+        start += 1
+    }
+    if start >= data.len {
+        return b""
+    }
+    var first = 0usize
+    while first < data.len && data[first] != 10 {
+        first += 1
+    }
+    var w = json.JsonInit(transcript.len)
+    json.ObjBegin(&mut w, transcript[..])
+    field(&mut w, transcript[..], "name", t.name)
+    field(&mut w, transcript[..], "prompt", t.prompt)
+    field(&mut w, transcript[..], "workspace", space)
+    if cfg.intent.len > 0 {
+        field(&mut w, transcript[..], "mode", cfg.intent)
+    }
+    if cfg.verification.len > 0 {
+        field(&mut w, transcript[..], "verification", cfg.verification)
+    }
+    if start > first {
+        json.Key(&mut w, transcript[..], b"earlier_steps_omitted")
+        json.BoolVal(&mut w, transcript[..], true)
+    }
+    json.Key(&mut w, transcript[..], b"steps")
+    json.ArrBegin(&mut w, transcript[..])
+    if w.overflow {
+        return b""
+    }
+    var tail = text.NewStringBuilder(transcript[w.pos..transcript.len])
+    for i in start + 1..data.len - 1 {
+        let ch = if data[i] == 10 {
+            44u8
+        } else {
+            data[i]
+        }
+        if !tail.AppendByte(ch) {
+            return b""
+        }
+    }
+    if !tail.Append("]}") {
+        return b""
+    }
+    return transcript[0..w.pos + tail.Len()]
+}
+
+func sessions(argc: usize) -> i32 uses /fs:ro, /env:ro, /io/stderr:wo, /io/stdout:wo {
+    if argc == 3 && os.argv(2) == "list" {
+        var raw: [131072]u8
+        let root = stateDir()
+        if !fs.exists(root) {
+            return 0
+        }
+        let got = fs.list(root, raw[..])
+        if got.err != 0 {
+            return failUsage("cannot list sessions")
+        }
+        var it: stdfs.DirIter
+        stdfs.DirStart(&mut it, raw[0..got.val])
+        while true {
+            let ent = stdfs.DirNext(&mut it) ?? stdfs.DirEntry.{  }
+            if ent.name.len == 0 {
+                break
+            }
+            let name = ent.name.as_str()
+            if sessionPaths(name) && fs.exists(journal) {
+                println("{}", name)
+            }
+        }
+        return 0
+    }
+    if argc != 4 || !sessionPaths(os.argv(3)) {
+        return failUsage("use session list, status ID or export ID")
+    }
+    let m = fs.mmap_ro(journal)
+    if m.err != 0 {
+        return failUsage("session not found")
+    }
+    defer fs.munmap(m.val)
+    if os.argv(2) == "export" {
+        print("{}", m.val.as_str())
+        return 0
+    }
+    if os.argv(2) == "status" {
+        var count = 0usize
+        for c in m.val {
+            if c == 10 {
+                count += 1
+            }
+        }
+        println("{} records={} bytes={} pending={} owner_file={}", os.argv(3), count, m.val.len, fs.exists(pending), fs.exists(lockPath))
+        return 0
+    }
+    return failUsage("use session list, status ID or export ID")
+}
+
+// Load the policy only after taking the workspace lock. A resumed check must
+// continue to gate completion even when the new invocation omits --verify.
+func restorePolicy(cfg: &mut Config) -> bool uses /fs:rw {
+    if cfg.session.len == 0 {
+        if cfg.intent.len > 0 && (fs.write_file(modePath, cfg.intent.bytes()) ?? 0usize) != cfg.intent.len {
+            return false
+        }
+    } else if fs.exists(modePath) {
+        let mode = stdfs.ReadTrimmed(modePath, modeSaved[..]) ?? b""
+        cfg.intent = mode.as_str()
+        if cfg.intent != "plan" && cfg.intent != "review" && cfg.intent != "execute" {
+            return false
+        }
+    }
+    if cfg.implementation {
+        if cfg.intent != "plan" {
+            return false
+        }
+        let m = fs.mmap_ro(journal)
+        if m.err != 0 {
+            return false
+        }
+        defer fs.munmap(m.val)
+        if !str.contains(m.val.as_str(), "\n{\"final\":") {
+            return false
+        }
+        if (fs.write_file(modePath, b"execute") ?? 0usize) != 7 {
+            return false
+        }
+        cfg.intent = "execute"
+    }
+    if cfg.intent == "plan" || cfg.intent == "review" {
+        if cfg.verification.len > 0 || cfg.backend == "--model" {
+            return false
+        }
+    }
+    if fs.exists(verifyPath) {
+        let n = stdfs.ReadFileAll(verifyPath, verifySaved[..]) ?? 0usize
+        if n == 0 || n > 1600 {
+            return false
+        }
+        let command = verifySaved[0..n].as_str()
+        if cfg.verification.len > 0 && cfg.verification != command {
+            return false
+        }
+        cfg.verification = command
+    } else if cfg.verification.len > 0 {
+        if (fs.write_file(verifyPath, cfg.verification.bytes()) ?? 0usize) != cfg.verification.len {
+            return false
+        }
+    }
+    return true
+}

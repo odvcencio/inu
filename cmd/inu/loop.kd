@@ -1,0 +1,209 @@
+pkg main
+
+import (
+    std.json
+    std.text
+)
+
+var transcript: [786432]u8
+
+var actionData: [65537]u8
+
+// Keep unread bytes between messages so pipelined and interactive callers
+// observe identical framing. A partial line at EOF is never an action.
+var chunk: [4096]u8
+
+var cursor: usize
+
+var available: usize
+
+func readLine(mut dst: []mut u8) -> usize uses /io/stdin:ro {
+    var n = 0usize
+    while n < dst.len {
+        if cursor == available {
+            available = io.read_stdin_some(chunk[..]) ?? 0usize
+            cursor = 0
+            if available == 0 {
+                return 0
+            }
+        }
+        let c = chunk[cursor]
+        cursor += 1
+        if c == 10 {
+            return n
+        }
+        dst[n] = c
+        n += 1
+    }
+    return 0
+}
+
+// Only a single tagged action is valid. Decode arguments before the next
+// Cells invocation reuses the output buffer.
+func action(data: []u8, mut args: []mut str) -> i32 {
+    var it = json.NewObjIter(data) ?? json.ObjIter.{  }
+    if it.data.len == 0 {
+        return -1
+    }
+    let first = it.Next() ?? json.JsonEntry.{  }
+    if first.key.len == 0 || it.pos != data.len {
+        return -1
+    }
+    let key = first.key.as_str()
+    if key == "\"final\"" && first.value[0] == 34 {
+        let out = json.UnescapeString(first.value, actionData[..]) ?? b""
+        if text.TrimAscii(out).len == 0 {
+            return -1
+        }
+        args[0] = out.as_str()
+        return 0
+    }
+    if key != "\"argv\"" {
+        return -1
+    }
+    var list = json.NewArrIter(first.value) ?? json.ArrIter.{  }
+    if list.data.len == 0 {
+        return -1
+    }
+    var n = 0usize
+    var pos = 0usize
+    while list.pos < list.data.len {
+        let raw = list.Next() ?? b""
+        if n == args.len || raw.len < 2 || raw[0] != 34 {
+            return -1
+        }
+        let s = json.UnescapeString(raw, actionData[pos..actionData.len]) ?? b""
+        if s.len == 0 && raw.len != 2 {
+            return -1
+        }
+        for c in s {
+            if c == 0 {
+                return -1
+            }
+        }
+        pos += s.len
+        if pos > 1800 {
+            return -1
+        }
+        args[n] = s.as_str()
+        n += 1
+    }
+    if n == 0 || !safePath(args[0]) {
+        return -1
+    }
+    return n as i32
+}
+
+// Persist the outcome before asking for another action.
+func loopTask(cfg: &Config, t: &Task, c: &Cell) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    var turn = 0u64
+    while true {
+        let payload = context(cfg, t, c.name)
+        if payload.len == 0 {
+            return result(t, c.name, 125, b"inu: unreadable or incomplete session log\n", cfg.report)
+        }
+        if cfg.progress {
+            eprintln("inu: {} model turn {} ({} bytes)", c.name, turn + 1, payload.len)
+        }
+        if cfg.backend == "--local" {
+            if !localDecision(cfg.driver, payload) {
+                return result(t, c.name, 125, b"inu: local chat request failed or returned no message\n", cfg.report)
+            }
+        } else if cfg.backend == "--stdio" {
+            println("{}", payload.as_str())
+            responseLen = readLine(response[..])
+            if responseLen == 0 {
+                return result(t, c.name, 2, b"inu: missing or oversized action line", true)
+            }
+        } else {
+            let rc = drive(c, payload)
+            if rc != 0 {
+                return result(t, c.name, rc, response[0..responseLen], cfg.report)
+            }
+        }
+        var args: [24]str
+        let count = action(response[0..responseLen], args[..])
+        if count < 0 {
+            return result(t, c.name, 2, b"inu: expected a single argv or final action\n", cfg.report)
+        }
+        let verifying = count == 0 && cfg.verification.len > 0
+        if count == 0 && !verifying {
+            if !saveMessage("final", args[0]) {
+                return failUsage("cannot save final answer")
+            }
+            return result(t, c.name, 0, args[0].bytes(), cfg.report)
+        }
+        if cfg.maxTools > 0 && turn >= cfg.maxTools {
+            break
+        }
+        let answer = args[0]
+        var size = count as usize
+        if verifying {
+            args[0] = "/bin/sh"
+            args[1] = "-c"
+            args[2] = cfg.verification
+            size = 3
+        } else if (cfg.intent == "plan" || cfg.intent == "review") && !inspectionOnly(args[0]) {
+            return result(t, c.name, 2, b"inu: planning and review allow only ls, cat, grep, head, tail and wc\n", cfg.report)
+        }
+        let cmd = args[0..size]
+        turn += 1
+        if cfg.progress {
+            eprintln("inu: tool {} {}", turn, args[0])
+        }
+        let request = if verifying {
+            cfg.verification.bytes()
+        } else {
+            response[0..responseLen].as_str().bytes()
+        }
+        let marker = fs.write_file(pending, request)
+        if marker.err != 0 || marker.val != request.len {
+            return failUsage("cannot record pending tool")
+        }
+        let status = execute(c, cmd)
+        if cfg.progress {
+            eprintln("inu: tool {} exit {} ({} bytes)", turn, status, responseLen)
+        }
+        if status == 125 {
+            return result(t, c.name, status, response[0..responseLen], cfg.report)
+        }
+        var w = json.JsonInit(event.len)
+        json.ObjBegin(&mut w, event[..])
+        json.Key(&mut w, event[..], b"argv")
+        json.ArrBegin(&mut w, event[..])
+        for arg in cmd {
+            json.StrVal(&mut w, event[..], arg.bytes())
+        }
+        json.ArrEnd(&mut w, event[..])
+        json.Key(&mut w, event[..], b"exit_code")
+        json.I64Val(&mut w, event[..], status as i64)
+        if verifying {
+            json.Key(&mut w, event[..], b"verification")
+            json.BoolVal(&mut w, event[..], true)
+        }
+        if clipped {
+            json.Key(&mut w, event[..], b"possibly_truncated")
+            json.BoolVal(&mut w, event[..], true)
+        }
+        if text.ValidUTF8(response[0..responseLen]) {
+            field(&mut w, event[..], "output", response[0..responseLen].as_str())
+        } else {
+            field(&mut w, event[..], "output", "[binary output omitted. Request a text view.]")
+        }
+        json.ObjEnd(&mut w, event[..])
+        if !saveLine(json.JsonText(&w, event[..]) ?? b"") {
+            return failUsage("cannot record tool result")
+        }
+        fs.unlink(pending)
+        if verifying && status == 0 {
+            if !saveMessage("final", answer) {
+                return failUsage("cannot save final answer")
+            }
+            return result(t, c.name, 0, answer.bytes(), cfg.report)
+        }
+        if verifying && !saveMessage("user", "Verification failed. Fix the issue before finishing.") {
+            return 125
+        }
+    }
+    return result(t, c.name, 125, b"inu: paused at requested tool limit, resume with the workspace ID\n", cfg.report)
+}

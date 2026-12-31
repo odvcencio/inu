@@ -1,0 +1,220 @@
+"""Exercise the built Inu binary with real Cells and Eusocia, plus scripted model replies."""
+import hashlib
+import json
+import os
+import subprocess
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+INU = ROOT / "dist/inu"
+
+
+def call(*args, data="", code=0, env=None):
+    done = subprocess.run(args, cwd=project, input=data, text=True, capture_output=True,
+                          timeout=30, env=env or config)
+    assert done.returncode == code, (args, done.returncode, done.stderr, done.stdout[:400])
+    return done.stdout
+
+
+def check(label, **details):
+    print(json.dumps(dict(check=label, **details), ensure_ascii=False), flush=True)
+
+
+def task(name, prompt, *options):
+    return call(INU, "assign", name, *options, data=prompt)
+
+
+def script(name, body):
+    path = scratch / name
+    path.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
+    path.chmod(0o700)
+    return str(path)
+
+
+def worker(report, name):
+    # The two Eusocia releases expose a worker's stdout in different places.
+    node = report["outputs"]["root.inu." + name]
+    raw = node["string"] if "string" in node else node["map"]["stdout"]["string"]
+    return json.loads(raw)
+
+
+class Chat(BaseHTTPRequestHandler):
+    requests = []
+
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        assert self.path == "/v1/chat/completions" and req["model"] == "fixture"
+        history = json.loads(req["messages"][-1]["content"])
+        self.requests.append(history)
+        if history["steps"]:
+            reply = {"final": history["steps"][-1]["output"]}
+        else:
+            reply = {"argv": ["/bin/cat", "input"]}
+        response = json.dumps({"choices": [{"message": {"content": json.dumps(reply)}}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(response)))
+        self.end_headers()
+        self.wfile.write(response)
+
+
+with tempfile.TemporaryDirectory(prefix="inu-check-") as temp:
+    scratch = Path(temp)
+    project = scratch / "project"
+    project.mkdir()
+    (project / "input").write_text("original\n")
+    state = scratch / "state"
+    config = dict(os.environ, CELLS_STATE_DIR=str(state), INU_HARNESS="/bin/cat",
+                  TMPDIR=temp, HOME=temp)
+    check("build", sha256=hashlib.sha256(INU.read_bytes()).hexdigest(),
+          cells=call("cells", "version").strip(), eusocia=call("eusocia", "version").strip())
+    prompt = '犬 "\\$" ${literal}\n$(touch unexpected)\n'
+    first = task("birch", prompt)
+    assert json.loads(first) == {"name": "birch", "prompt": prompt}
+    assert call(INU, "run", data=first) == prompt
+    assert call(INU, data="x" * 8192) == "x" * 8192
+    call(INU, data="x" * 8193, code=2)
+    check("literal pipe and byte limit", prompt=prompt, max_bytes=8192)
+
+    second = task("cedar", "review", "--after", "birch")
+    start = set(state.iterdir())
+    for bad in [first + first, second + first, first + "broken", "",
+                '{"name":"a","prompt":"x","network":"host"}',
+                '{"name":"a","prompt":"x","name":"b"}']:
+        call(INU, "swarm", data=bad, code=2)
+    call(INU, "run", data=second, code=2)
+    call(INU, "assign", "../bad", "-p", "x", code=2)
+    assert set(state.iterdir()) == start
+    check("invalid batches rejected before dispatch", new_workspaces=0)
+
+    job = task("oak", "make a change")
+    actions = [{"argv": ["/bin/sh", "-c", 'echo "$INU_AGENT" > change']},
+               {"argv": ["/bin/cat", "change"]}, {"final": "verified"}]
+    with subprocess.Popen([INU, "run", "--stdio"], cwd=project, env=config, text=True,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as session:
+        session.stdin.write(job)
+        session.stdin.flush()
+        for i, action in enumerate(actions):
+            history = json.loads(session.stdout.readline())
+            assert len(history["steps"]) == i
+            session.stdin.write(json.dumps(action) + "\n")
+            session.stdin.flush()
+        result = json.loads(session.stdout.readline())
+        assert session.wait(timeout=5) == 0 and result["output"] == "verified"
+    assert history["steps"][-1]["output"] == "oak\n"
+    diff = call("cells", "ws", "diff", result["workspace"])
+    assert "A change" in diff and not (project / "change").exists()
+    check("interactive tool loop", steps=history["steps"], diff=diff.strip(), source_changed=False)
+
+    invalid = job + '{"argv":["/bin/true"],"final":"ambiguous"}\n'
+    call(INU, "run", "--stdio", data=invalid, code=2)
+    done = '{"final":"done"}\n'
+    step = '{"argv":["/bin/true"]}\n'
+    write = json.dumps({"argv":["/bin/sh","-c","echo one >> once"]}) + "\n"
+    paused = call(INU, "run", "--stdio", "--max-tool-calls", "1",
+                  data=job+write+step, code=125)
+    sid = json.loads(paused.splitlines()[-1])["workspace"]
+    assert sid in call(INU,"session","list").splitlines()
+    resumed = call(INU, "resume", sid, "--stdio", data='{"argv":["/bin/cat","once"]}\n'+done)
+    assert json.loads(resumed.splitlines()[1])["steps"][-1]["output"] == "one\n"
+    assert not (project/"once").exists()
+    check("operator limit paused and resumed", workspace=sid, lines_written=1)
+
+    # A lost controller can reconnect, even after the original process is killed.
+    with subprocess.Popen([INU,"run","--stdio"], cwd=project, env=config, text=True,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        proc.stdin.write(job+write)
+        proc.stdin.flush()
+        sid = json.loads(proc.stdout.readline())["workspace"]
+        assert json.loads(proc.stdout.readline())["steps"][0]["exit_code"] == 0
+        call(INU,"resume",sid,"--stdio",data=done,code=2)
+        proc.kill()
+        proc.wait(timeout=5)
+    resumed = call(INU,"resume",sid,"--stdio",data=done)
+    assert len(json.loads(resumed.splitlines()[0])["steps"]) == 1
+    (state/sid/"inu.pending").write_text(step)
+    call(INU,"resume",sid,"--stdio",data=done,code=2)
+    call(INU,"resume",sid,"--stdio","--ack-pending",data=done)
+    log = call(INU,"session","export",sid)
+    assert "interrupted" in log and log.count("echo one") == 1
+    check("session lock, process kill recovery and uncertain tool refusal", workspace=sid)
+
+    large = json.dumps({"argv":["/bin/sh","-c","printf '%060000d' 1"]}) + "\n"
+    lines = call(INU, "run", "--stdio", data=job + large * 12 + done).splitlines()
+    last = json.loads(lines[-2])
+    assert last["earlier_steps_omitted"] and last["prompt"] == "make a change"
+    saved = call(INU,"session","export",last["workspace"])
+    outputs = [json.loads(row)["output"] for row in saved.splitlines() if '"argv"' in row]
+    assert len(outputs) == 12 and all(len(o) == 60000 for o in outputs)
+    check("large history retained across context rollover", calls=len(outputs), journal_bytes=len(saved),
+          recent_calls=len(last["steps"]), result=json.loads(lines[-1])["output"])
+
+    refused = call(INU,"review","-p","CLI","--stdio",data=write,code=2)
+    assert "allow only" in json.loads(refused.splitlines()[-1])["output"]
+    plan = call(INU,"plan","-p","add a marker","--stdio",data=done)
+    sid = json.loads(plan.splitlines()[-1])["workspace"]
+    assert json.loads(plan.splitlines()[0])["mode"] == "plan"
+    # Rejected completion must not be saved as an accepted answer.
+    result = call(INU,"execute",sid,"--stdio","--verify","test -f once",data=done,code=2)
+    assert json.loads(result.splitlines()[1])["steps"][-2]["exit_code"] == 1
+    result = call(INU,"resume",sid,"--stdio",data=write+done)
+    assert json.loads(result.splitlines()[-1])["exit_code"] == 0
+    log = [json.loads(row) for row in call(INU,"session","export",sid).splitlines()]
+    assert [e["exit_code"] for e in log if e.get("verification")] == [1,0]
+    check("review tool restriction and saved plan with persistent verification", verification=[1,0])
+
+    model = script("model", """if grep -q '"steps":\\[\\]' ; then
+    echo '{"argv":["/bin/cat","input"]}'
+else
+    echo '{"final":"checked"}'
+fi""")
+    assert call(INU, "run", "--model", model, data=job) == "checked"
+    check("scripted in-cell adapter", answer="checked")
+    chat = script("chat", """echo '{"final":"ok"}'""")
+    answers = [json.loads(line) for line in call(INU,"chat","--model",chat,"--json",
+               data="first question\nfollow up\n/quit\n").splitlines() if line]
+    assert len(answers) == 2 and answers[0]["workspace"] == answers[1]["workspace"]
+    assert "follow up" in call(INU,"session","export",answers[0]["workspace"])
+    check("plain chat retains session", replies=len(answers))
+    with ThreadingHTTPServer(("127.0.0.1", 0), Chat) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            local = dict(config, INU_PORT=str(server.server_port))
+            answer = call(INU, "--local", "fixture", "-p", "read input", env=local)
+            assert answer == "original\n" and len(Chat.requests) == 2
+            check("scripted loopback chat", turns=len(Chat.requests), answer=answer)
+        finally:
+            server.shutdown()
+            thread.join()
+
+    recipe = call(INU, "swarm", "--emit", data=first + second)
+    assert "timeout = 0ms" in recipe
+    custom = call(INU, "swarm", "--emit", "--worker-timeout-ms", "93000", data=first)
+    assert "timeout = 93000ms" in custom
+    assert "after birch" in recipe and "touch unexpected" not in recipe
+    (scratch / "jobs.eus").write_text(recipe)
+    call("eusocia", "check", scratch / "jobs.eus")
+    report = json.loads(call(INU, "swarm", data=first + second))
+    a, b = worker(report, "birch"), worker(report, "cedar")
+    assert report["succeeded"] and a["workspace"] != b["workspace"]
+    assert a["output"] == prompt and b["output"] == "review"
+    assert not (project / "unexpected").exists()
+    check("Eusocia ordered swarm", workers=[a, b], run=report["run_id"])
+    failed = json.loads(call(INU, "swarm", "--harness", "/bin/false", data=first + second, code=1))
+    assert not failed["succeeded"] and "root.inu.cedar" not in failed["outputs"]
+    check("failed prerequisite", status=failed["status"], dependent_ran=False)
+
+    # Simulate an unavailable backend without replacing the host installation.
+    blocked = scratch / "blocked"
+    blocked.mkdir()
+    (blocked / "cells").symlink_to("/bin/false")
+    sentinel = script("sentinel", 'touch unexpected')
+    call(INU, "--harness", sentinel, "-p", "test", env=dict(config, PATH=str(blocked)), code=1)
+    assert not (project / "unexpected").exists()
+    check("Cells unavailable", host_fallback=False)
