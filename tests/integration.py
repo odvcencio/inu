@@ -55,7 +55,11 @@ class Chat(BaseHTTPRequestHandler):
         assert self.path == "/v1/chat/completions" and req["model"] in ("fixture", GLIMMER)
         history = json.loads(req["messages"][-1]["content"])
         self.requests.append(history)
+        assert req.get("share_system_prompt", False) == (req["model"] == GLIMMER)
         if req["model"] == GLIMMER:
+            system, user = req["messages"]
+            assert system["role"] == "system" and user["role"] == "user"
+            assert history["workspace"] not in system["content"]
             assert req["prompt_cache_key"] == history["workspace"]
             if history["prompt"] == "auto recovery":
                 last = history["steps"][-1] if history["steps"] else {}

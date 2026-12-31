@@ -129,6 +129,10 @@ func localDecision(cfg: &Config, space: str, history: []u8) -> bool uses /env:ro
     field(&mut w, chatBody[..], "model", cfg.driver)
     if glimmer(cfg) {
         field(&mut w, chatBody[..], "prompt_cache_key", space)
+        // Keep the system message static. All workspace-specific data,
+        // including the assignment, goes in the private user message.
+        json.Key(&mut w, chatBody[..], b"share_system_prompt")
+        json.BoolVal(&mut w, chatBody[..], true)
     }
     if cfg.trace {
         json.Key(&mut w, chatBody[..], b"glimmer_trace")
