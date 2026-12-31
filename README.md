@@ -45,6 +45,31 @@ Without `--reasoning`, Inu leaves the choice to the server. The native Glimmer s
 
 With `--progress`, Inu shows prompt, cached, completion and reasoning token counts when the server supplies usage. After each turn, a native Glimmer server with phase timings also reports milliseconds spent processing the prompt, reasoning and generating the answer. Inu writes these measurements to stderr so pipelines can read the result from stdout. A Glimmer worker uses its Cells workspace ID as a prompt cache key. Alternating workers can reuse matching prompt prefixes without mixing their sessions. The parallel Kuda server shares each decode step across up to four workers. With `--progress`, the peak batch size and the number of shared steps show whether requests overlapped.
 
+### Run a short Kuda script
+
+Ask Glimmer to “Find the lines containing ERROR in events.log.” Inu prompts
+Glimmer to use Kuda for searches, calculations and one-off scripts. You can
+still request a specific tool or language. Plan and review keep their
+inspection limits and reject scripts.
+
+A controller using `--stdio` can send the same action on one line.
+
+```json
+{"kuda":"let data = fs.mmap_ro(\"events.log\")?\ndefer fs.munmap(data)\nprintln(\"{} bytes\", data.len)"}
+```
+
+Inu wraps the body in a fallible `main` with file access, stdout and stderr.
+It imports `std.text` when the body uses `text.`. Start with `pkg ` to provide
+a complete source file instead. Put a trusted standalone `kuda` on PATH
+or set `INU_KUDA` to its absolute path. Inu stages the compiler and source
+read-only and runs both compilation and execution in the task's offline
+Cell. The session records the source, exit code and output. Use
+`inu session export SESSION` to see them.
+
+To test the default against a running server, run
+`python3 tests/live_kuda.py --peer IP:8421`. The test asks for matching
+lines without naming a tool and checks the script, output and workspace diff.
+
 ### Inspect a Glimmer turn
 
 Add `--trace` when using the native Glimmer server. For example, run a review and use its workspace ID to inspect the result.
@@ -107,7 +132,7 @@ Inu stages one executable up to 256 MiB and the current input in a private direc
 A live controller follows the same sequence.
 
 1. Write one assignment and a newline. Flush the pipe.
-2. Read a JSON line with `name`, `workspace`, `prompt` and `steps`. Tool steps record `argv`, `exit_code` and `output`. A follow-up can include prior `final`, `user` and `interrupted` records. Respect the optional `mode` field.
+2. Read a JSON line with `name`, `workspace`, `prompt` and `steps`. Tool steps record `argv` or `kuda`, `exit_code` and `output`. A follow-up can include prior `final`, `user` and `interrupted` records. Respect the optional `mode` field.
 3. Write exactly one action and a newline. Use `{"argv":["/bin/cat","README.md"]}` for a tool or `{"final":"answer"}` to finish. Flush the pipe.
 4. Repeat from step 2 until the line contains `workspace` and `exit_code`. Check the process exit status as well.
 

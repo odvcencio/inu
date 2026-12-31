@@ -158,6 +158,28 @@ with tempfile.TemporaryDirectory(prefix="inu-check-") as temp:
     invalid = job + '{"argv":["/bin/true"],"final":"ambiguous"}\n'
     call(INU, "run", "--stdio", data=invalid, code=2)
     done = '{"final":"done"}\n'
+    snippet = 'let data = fs.mmap_ro("input")?\ndefer fs.munmap(data)\nprintln("{}$(touch unexpected)", data.as_str())'
+    action = json.dumps({"kuda": snippet}) + "\n"
+    lines = call(INU, "run", "--stdio", data=job + action + done).splitlines()
+    step = json.loads(lines[1])["steps"][0]
+    assert step == {"kuda": snippet, "exit_code": 0, "output": "original\n$(touch unexpected)\n"}, step
+    diff = call("cells", "ws", "diff", json.loads(lines[-1])["workspace"])
+    assert "unexpected" not in diff and ".inu-script" not in diff and "script.kd" not in diff, diff
+    for mode in ("plan", "review"):
+        call(INU, mode, "-p", "inspect input", "--stdio", data=action, code=2)
+    for bad in ({"kuda": ""}, {"kuda": "x\0y"}, {"kuda": snippet, "final": "done"}):
+        call(INU, "run", "--stdio", data=job + json.dumps(bad) + "\n", code=2)
+    bodies = ['println("context.txt")', 'let (a, b) = text.Cut(b"a:b", 58) ?? (b"", b"")\nprintln("{}", b.as_str())',
+              'pkg demo\nfunc main() -> i32 uses /io/stdout:wo {\n    println("complete")\n    return 0\n}']
+    scripts = "".join(json.dumps({"kuda": body}) + "\n" for body in bodies)
+    lines = call(INU, "run", "--stdio", data=job + scripts + done).splitlines()
+    steps = json.loads(lines[-2])["steps"]
+    assert [(s["exit_code"], s["output"]) for s in steps] == [(0, "context.txt\n"), (0, "b\n"), (0, "complete\n")], steps
+    lines = call(INU, "run", "--stdio", data=job + action + done,
+                 env=dict(config, INU_KUDA="./kuda")).splitlines()
+    failed = json.loads(lines[1])["steps"][0]
+    assert failed["exit_code"] == 127 and "INU_KUDA" in failed["output"]
+    check("Kuda script runs in the workspace without shell interpolation or staged files in its diff")
     step = '{"argv":["/bin/true"]}\n'
     write = json.dumps({"argv":["/bin/sh","-c","echo one >> once"]}) + "\n"
     paused = call(INU, "run", "--stdio", "--max-tool-calls", "1",

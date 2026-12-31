@@ -13,6 +13,9 @@ func traceCount(w: &mut json.JsonBuf, data: []u8, key: str) {
 }
 
 func traceAction(action: []u8) -> str {
+    if value(action, "kuda").len > 0 {
+        return "kuda"
+    }
     if value(action, "argv").len > 0 {
         return "tool"
     }

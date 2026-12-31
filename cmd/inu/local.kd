@@ -156,12 +156,24 @@ func localDecision(cfg: &Config, space: str, history: []u8) -> bool uses /env:ro
         Later user entries update the goal. Earlier steps may be omitted. Files persist between calls. Shell state does not.
         To finish, use {"final":"your answer, checks and any remaining limits"}.
         """
+    var base = instructions
+    var scriptBuf: [4096]u8
+    if allowKuda(cfg) {
+        let scripts = """
+
+            Kuda is your native language. For one-off scripts, file searches, filtering and calculations use the kuda action instead of Python, grep or shell. Honor explicit requests for another tool or language. Keep the project's language for edits.
+            Reply with {"kuda":"body of main"} to run Kuda inside the workspace. The wrapper imports std.text and provides a fallible main with file access, stdout and stderr. Omit pkg, imports, main and return 0. Use newlines, no semicolons. Example for a line search:
+            {"kuda":"let data = fs.mmap_ro(\"build.log\")?\ndefer fs.munmap(data)\nvar rest = data\nwhile rest.len > 0 {\n    let (line, tail) = text.Cut(rest, 10) ?? (rest, b\"\")\n    if str.contains(line.as_str(), \"WARN\") {\n        println(\"{}\", line.as_str())\n    }\n    rest = tail\n}"}
+            Check the resulting output and fix compiler errors using another kuda action.
+            """
+        base = concat(instructions, scripts, scriptBuf[..])
+    }
     if cfg.coordinator.len > 0 {
         var promptBuf: [4096]u8
-        let prompt = concat(instructions, "\nA coordinator is available. To ask it a question use {\"ask\":\"your question\"}. Its reply arrives as a user step. Follow the latest user instruction before finishing.", promptBuf[..])
+        let prompt = concat(base, "\nA coordinator is available. To ask it a question use {\"ask\":\"your question\"}. Its reply arrives as a user step. Follow the latest user instruction before finishing.", promptBuf[..])
         message(&mut w, "system", prompt)
     } else {
-        message(&mut w, "system", instructions)
+        message(&mut w, "system", base)
     }
     message(&mut w, "user", history.as_str())
     json.ArrEnd(&mut w, chatBody[..])

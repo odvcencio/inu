@@ -94,6 +94,10 @@ func invoke(args: []str) -> i32 uses /proc:exec, /io/stderr:wo {
 // Every turn, including model-selected commands, enters this same workspace.
 // No command can replace the policy flags. The only shell fragment is fixed.
 func execute(c: &Cell, command: []str) -> i32 uses /proc:exec, /io/stderr:wo {
+    return executeBound(c, command, false)
+}
+
+func executeBound(c: &Cell, command: []str, staged: bool) -> i32 uses /proc:exec, /io/stderr:wo {
     var a: [48]str
     a[0] = "cells"
     a[1] = "ws"
@@ -106,7 +110,7 @@ func execute(c: &Cell, command: []str) -> i32 uses /proc:exec, /io/stderr:wo {
     a[8] = "--env"
     a[9] = c.agent
     var n = 10usize
-    if command.len == 0 {
+    if command.len == 0 || staged {
         a[n] = "--ro"
         a[n + 1] = c.dir
         n += 2

@@ -50,12 +50,20 @@ func action(data: []u8, mut args: []mut str) -> i32 {
         return -1
     }
     let key = first.key.as_str()
-    if (key == "\"final\"" || key == "\"ask\"") && first.value[0] == 34 {
+    if (key == "\"final\"" || key == "\"ask\"" || key == "\"kuda\"") && first.value[0] == 34 {
         let out = json.UnescapeString(first.value, actionData[..]) ?? b""
         if text.TrimAscii(out).len == 0 {
             return -1
         }
         args[0] = out.as_str()
+        if key == "\"kuda\"" {
+            for b in out {
+                if b == 0 {
+                    return -1
+                }
+            }
+            return -3
+        }
         if key == "\"ask\"" {
             return -2
         }
@@ -135,8 +143,12 @@ func loopTask(cfg: &Config, t: &Task, c: &Cell) -> i32 uses /net:rw, /env:ro, /i
             }
             continue
         }
-        if count < 0 {
-            return result(t, c.name, 2, b"inu: expected a single argv or final action\n", cfg.report)
+        let script = count == -3
+        if script && !allowKuda(cfg) {
+            return result(t, c.name, 2, b"inu: Kuda scripts require Glimmer or stdio outside planning and review\n", cfg.report)
+        }
+        if count < 0 && !script {
+            return result(t, c.name, 2, b"inu: expected one valid action\n", cfg.report)
         }
         let verifying = count == 0 && cfg.verification.len > 0
         if count == 0 && !verifying {
@@ -156,7 +168,12 @@ func loopTask(cfg: &Config, t: &Task, c: &Cell) -> i32 uses /net:rw, /env:ro, /i
             break
         }
         let answer = args[0]
-        var size = count as usize
+        var size = 1usize
+        if script {
+            args[0] = "kuda"
+        } else {
+            size = count as usize
+        }
         if verifying {
             args[0] = "/bin/sh"
             args[1] = "-c"
@@ -179,7 +196,11 @@ func loopTask(cfg: &Config, t: &Task, c: &Cell) -> i32 uses /net:rw, /env:ro, /i
         if marker.err != 0 || marker.val != request.len {
             return failUsage("cannot record pending tool")
         }
-        let status = execute(c, cmd)
+        let status = if script {
+            runKuda(c, answer)
+        } else {
+            execute(c, cmd)
+        }
         if cfg.progress {
             eprintln("inu: tool {} exit {} ({} bytes)", turn, status, responseLen)
         }
@@ -188,12 +209,16 @@ func loopTask(cfg: &Config, t: &Task, c: &Cell) -> i32 uses /net:rw, /env:ro, /i
         }
         var w = json.JsonInit(event.len)
         json.ObjBegin(&mut w, event[..])
-        json.Key(&mut w, event[..], b"argv")
-        json.ArrBegin(&mut w, event[..])
-        for arg in cmd {
-            json.StrVal(&mut w, event[..], arg.bytes())
+        if script {
+            field(&mut w, event[..], "kuda", answer)
+        } else {
+            json.Key(&mut w, event[..], b"argv")
+            json.ArrBegin(&mut w, event[..])
+            for arg in cmd {
+                json.StrVal(&mut w, event[..], arg.bytes())
+            }
+            json.ArrEnd(&mut w, event[..])
         }
-        json.ArrEnd(&mut w, event[..])
         json.Key(&mut w, event[..], b"exit_code")
         json.I64Val(&mut w, event[..], status as i64)
         if verifying {
