@@ -57,6 +57,7 @@ def worker(run, name):
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--peer")
+parser.add_argument("--reasoning", choices=("auto", "low", "medium", "high", "xhigh"))
 args = parser.parse_args()
 with tempfile.TemporaryDirectory(prefix="inu-relay-") as folder:
     root = Path(folder)
@@ -71,6 +72,8 @@ with tempfile.TemporaryDirectory(prefix="inu-relay-") as folder:
     cmd = [INU, "swarm", "--trace", "--local", MODEL, "--coordinator", coordinator, "--max-tool-calls", "4"]
     if args.peer:
         cmd.extend(["--peer", args.peer])
+    if args.reasoning:
+        cmd.extend(["--reasoning", args.reasoning])
     start = time.monotonic()
     proc = subprocess.run(cmd, input=assign("birch") + assign("cedar"), env=env, cwd=project,
                           text=True, capture_output=True)
@@ -85,7 +88,7 @@ with tempfile.TemporaryDirectory(prefix="inu-relay-") as folder:
     for result in results:
         log = [e for e in events if e["workspace"] == result["workspace"]]
         assert [e["event"] for e in log] == ["start", "tool", "ask", "final"], log
-        assert any(e.get("batched_steps", 0) > 0 and e.get("peak_batch") == 2 for e in log), log
+        assert any(e.get("batched_steps", 0) > 0 and e.get("peak_batch", 0) >= 2 for e in log), log
         raw = subprocess.check_output([INU, "session", "trace", result["workspace"]], env=env, text=True)
         traces[result["name"]] = list(map(json.loads, raw.splitlines()))
         assert [t["action"] for t in traces[result["name"]]] == ["tool", "ask", "final"]

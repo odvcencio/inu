@@ -160,6 +160,7 @@ A worker waits for each coordinator call. Avoid waiting on a dependent or queued
 
 ```sh
 INU_PORT=8421 python3 tests/live_swarm.py
+INU_PORT=8421 python3 tests/live_swarm.py --reasoning medium
 ```
 
 ## Review and keep changes
