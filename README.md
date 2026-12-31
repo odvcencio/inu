@@ -45,6 +45,22 @@ Without `--reasoning`, Inu leaves the choice to the server. The native Glimmer s
 
 With `--progress`, Inu shows prompt, cached, completion and reasoning token counts when the server supplies usage. After each turn, a native Glimmer server with phase timings also reports milliseconds spent processing the prompt, reasoning and generating the answer. Inu writes these measurements to stderr so pipelines can read the result from stdout. A Glimmer worker uses its Cells workspace ID as a prompt cache key. Alternating workers can reuse matching prompt prefixes without mixing their sessions. The parallel Kuda server shares each decode step across up to four workers. With `--progress`, the peak batch size and the number of shared steps show whether requests overlapped.
 
+### Inspect a Glimmer turn
+
+Add `--trace` when using the native Glimmer server. For example, run a review and use its workspace ID to inspect the result.
+
+```sh
+inu review --local muse-glimmer-1.5-30b-nvfp4 --reasoning medium --trace --progress -p 'Explain the failing test.'
+inu session trace ID
+inu session export ID
+```
+
+The trace prints one JSON line per traced model response. Each line identifies the action, requested effort, token counts, timings and shared decode steps. Expand the `trace` array to see prompt processing, reasoning and answer generation. Each point counts tokens in its phase and milliseconds since the server began processing the prompt. Glimmer records a point every 32 generated tokens and at phase changes. Direct turns may have no reasoning phase.
+
+The session export contains the visible answers, tool results and coordinator exchanges. Inu stores the counters separately in `inu.trace.jsonl` and excludes them from model prompts. Trace records contain no private reasoning text. The server returns them after a turn completes. If tracing is unavailable, Inu warns on stderr and continues the task.
+
+For a swarm, add `--trace` to `inu swarm` and use the workspace ID from each worker’s result. Repeat the flag on resume to append new turns.
+
 For Glimmer, Inu sends a 12 KiB window of recent steps plus the assignment and retains the latest user follow-up when it falls outside that window. Long tool output keeps the beginning and end, with `output_omitted_bytes` recording the size of the gap. Use a focused command to inspect any missing lines. The journal keeps the original captured tool results. The stdio protocol and other models keep their existing context window.
 
 ## Keep working in the same cell

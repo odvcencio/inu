@@ -104,7 +104,7 @@ func effortFor(cfg: &Config, history: []u8) -> str {
     return effort
 }
 
-func localDecision(cfg: &Config, space: str, history: []u8) -> bool uses /env:ro, /net:rw, /io/stderr:wo {
+func localDecision(cfg: &Config, space: str, history: []u8) -> bool uses /env:ro, /net:rw, /io/stderr:wo, /fs:rw {
     let peer = cfg.peer
     var addrBuf: [32]u8
     var addr = peer
@@ -129,6 +129,10 @@ func localDecision(cfg: &Config, space: str, history: []u8) -> bool uses /env:ro
     field(&mut w, chatBody[..], "model", cfg.driver)
     if glimmer(cfg) {
         field(&mut w, chatBody[..], "prompt_cache_key", space)
+    }
+    if cfg.trace {
+        json.Key(&mut w, chatBody[..], b"glimmer_trace")
+        json.BoolVal(&mut w, chatBody[..], true)
     }
     let effort = effortFor(cfg, history)
     if effort.len > 0 {
@@ -208,6 +212,9 @@ func localDecision(cfg: &Config, space: str, history: []u8) -> bool uses /env:ro
     // A provider may truncate immediately after a syntactically complete
     // object. Never run that prefix as if the model had finished the turn.
     let reason = value(first, "finish_reason")
+    if cfg.trace && reason.as_str() == "\"length\"" {
+        let _ = saveTrace(reply.body, space, effort, "length")
+    }
     if choices.pos != choices.data.len || (reason.len > 0 && reason.as_str() != "\"stop\"") {
         return false
     }
@@ -216,6 +223,9 @@ func localDecision(cfg: &Config, space: str, history: []u8) -> bool uses /env:ro
         return false
     }
     let answer = json.UnescapeString(content, response[..]) ?? b""
+    if cfg.trace && !saveTrace(reply.body, space, effort, traceAction(answer)) {
+        eprintln("inu: Glimmer trace unavailable or could not be saved")
+    }
     responseLen = answer.len
     return responseLen > 0 && responseLen < response.len
 }

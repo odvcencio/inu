@@ -30,6 +30,10 @@ var modePath: str
 
 var verifyPath: str
 
+var traceBuf: [800]u8
+
+var tracePath: str
+
 var journal: str
 
 var lockPath: str
@@ -76,6 +80,7 @@ func sessionPaths(space: str) -> bool uses /env:ro {
     if !b.Append(state) || !b.Append("/") || !b.Append(space) {
         return false
     }
+    tracePath = concat(b.String(), "/inu.trace.jsonl", traceBuf[..])
     journal = concat(b.String(), "/inu.jsonl", logBuf[..])
     lockPath = concat(b.String(), "/inu.owner", lockBuf[..])
     modePath = concat(b.String(), "/inu.mode", modeBuf[..])
@@ -245,7 +250,16 @@ func sessions(argc: usize) -> i32 uses /fs:ro, /env:ro, /io/stderr:wo, /io/stdou
         return 0
     }
     if argc != 4 || !sessionPaths(os.argv(3)) {
-        return failUsage("use session list, status ID or export ID")
+        return failUsage("use session list, status ID, trace ID or export ID")
+    }
+    if os.argv(2) == "trace" {
+        let trace = fs.mmap_ro(tracePath)
+        if trace.err != 0 {
+            return failUsage("no trace recorded for this session")
+        }
+        defer fs.munmap(trace.val)
+        print("{}", trace.val.as_str())
+        return 0
     }
     let m = fs.mmap_ro(journal)
     if m.err != 0 {
@@ -266,7 +280,7 @@ func sessions(argc: usize) -> i32 uses /fs:ro, /env:ro, /io/stderr:wo, /io/stdou
         println("{} records={} bytes={} pending={} owner_file={}", os.argv(3), count, m.val.len, fs.exists(pending), fs.exists(lockPath))
         return 0
     }
-    return failUsage("use session list, status ID or export ID")
+    return failUsage("use session list, status ID, trace ID or export ID")
 }
 
 // Load the policy only after taking the workspace lock. A resumed check must

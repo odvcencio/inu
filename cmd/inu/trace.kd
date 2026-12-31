@@ -1,0 +1,81 @@
+pkg main
+
+import std.json
+
+var traceWire: [32768]u8
+
+// Store typed counters only. Never copy provider extensions, prompt text,
+// tool arguments or model output to the trace or back into model context.
+func traceCount(w: &mut json.JsonBuf, data: []u8, key: str) {
+    let count = json.ReadU64(value(data, key)) ?? 0u64
+    json.Key(w, traceWire[..], key.bytes())
+    json.U64Val(w, traceWire[..], count)
+}
+
+func traceAction(action: []u8) -> str {
+    if value(action, "argv").len > 0 {
+        return "tool"
+    }
+    if value(action, "ask").len > 0 {
+        return "ask"
+    }
+    if value(action, "final").len > 0 {
+        return "final"
+    }
+    return "unknown"
+}
+
+func saveTrace(body: []u8, space: str, effort: str, kind: str) -> bool uses /fs:rw {
+    var points = json.NewArrIter(value(body, "glimmer_trace")) ?? json.ArrIter.{  }
+    if points.data.len == 0 {
+        return false
+    }
+    var w = json.JsonInit(traceWire.len)
+    json.ObjBegin(&mut w, traceWire[..])
+    field(&mut w, traceWire[..], "workspace", space)
+    field(&mut w, traceWire[..], "action", kind)
+    if effort.len == 0 {
+        field(&mut w, traceWire[..], "effort", "default")
+    } else {
+        field(&mut w, traceWire[..], "effort", effort)
+    }
+    let usage = value(body, "usage")
+    traceCount(&mut w, usage, "prompt_tokens")
+    traceCount(&mut w, value(usage, "prompt_tokens_details"), "cached_tokens")
+    traceCount(&mut w, usage, "completion_tokens")
+    traceCount(&mut w, value(usage, "completion_tokens_details"), "reasoning_tokens")
+    let timing = value(body, "timings")
+    let fields = ["prefill_ms", "reasoning_ms", "answer_ms", "peak_batch", "batched_steps"]
+    for key in fields {
+        traceCount(&mut w, timing, key)
+    }
+    json.Key(&mut w, traceWire[..], b"trace")
+    json.ArrBegin(&mut w, traceWire[..])
+    var count = 0usize
+    while points.pos < points.data.len {
+        let point = points.Next() ?? b""
+        let phase = value(point, "phase").as_str()
+        if phase != "\"prefill\"" && phase != "\"reasoning\"" && phase != "\"answer\"" {
+            return false
+        }
+        json.ObjBegin(&mut w, traceWire[..])
+        field(&mut w, traceWire[..], "phase", phase.bytes()[1..phase.len - 1].as_str())
+        traceCount(&mut w, point, "tokens")
+        traceCount(&mut w, point, "elapsed_ms")
+        json.ObjEnd(&mut w, traceWire[..])
+        count += 1
+    }
+    json.ArrEnd(&mut w, traceWire[..])
+    json.ObjEnd(&mut w, traceWire[..])
+    let encoded = json.JsonText(&w, traceWire[..]) ?? b""
+    if count == 0 || encoded.len == 0 || encoded.len >= traceWire.len {
+        return false
+    }
+    traceWire[encoded.len] = 10
+    let fd = fs.open_append(tracePath) ?? -1i32
+    if fd < 0 {
+        return false
+    }
+    defer fs.close(fd)
+    return (fs.append(fd, traceWire[..encoded.len + 1]) ?? 0usize) == encoded.len + 1 && fs.fsync(fd).err == 0
+}

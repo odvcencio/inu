@@ -68,7 +68,7 @@ with tempfile.TemporaryDirectory(prefix="inu-relay-") as folder:
     coordinator.write_text(COORDINATOR)
     coordinator.chmod(0o700)
     env = dict(os.environ, HOME=folder, CELLS_STATE_DIR=str(root / "state"))
-    cmd = [INU, "swarm", "--local", MODEL, "--coordinator", coordinator, "--max-tool-calls", "4"]
+    cmd = [INU, "swarm", "--trace", "--local", MODEL, "--coordinator", coordinator, "--max-tool-calls", "4"]
     if args.peer:
         cmd.extend(["--peer", args.peer])
     start = time.monotonic()
@@ -81,9 +81,13 @@ with tempfile.TemporaryDirectory(prefix="inu-relay-") as folder:
     results = [worker(run, name) for name in ("birch", "cedar")]
     assert run["succeeded"] and [r["output"].strip() for r in results] == ["43", "9"], results
     assert len({r["workspace"] for r in results}) == 2
+    traces = {}
     for result in results:
         log = [e for e in events if e["workspace"] == result["workspace"]]
         assert [e["event"] for e in log] == ["start", "tool", "ask", "final"], log
         assert any(e.get("batched_steps", 0) > 0 and e.get("peak_batch") == 2 for e in log), log
-    print(json.dumps(dict(run=run["run_id"], seconds=round(time.monotonic() - start, 3),
+        raw = subprocess.check_output([INU, "session", "trace", result["workspace"]], env=env, text=True)
+        traces[result["name"]] = list(map(json.loads, raw.splitlines()))
+        assert [t["action"] for t in traces[result["name"]]] == ["tool", "ask", "final"]
+    print(json.dumps(dict(traces=traces, run=run["run_id"], seconds=round(time.monotonic() - start, 3),
                           events=events, workers=results), indent=2))

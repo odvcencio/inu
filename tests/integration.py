@@ -96,6 +96,9 @@ class Chat(BaseHTTPRequestHandler):
             choice["message"]["content"] = '{"argv":["/bin/cat"'
         payload = {"choices": choices}
         if history["prompt"] == "auto recovery":
+            assert req["glimmer_trace"] is True
+            payload["glimmer_trace"] = [{"phase": "prefill", "tokens": 5, "elapsed_ms": 17,
+                                          "extra": "omit this field"}]
             payload["timings"] = {"prefill_ms": 17, "reasoning_ms": 35, "answer_ms": 9}
         response = json.dumps(payload).encode()
         self.send_response(200)
@@ -241,11 +244,20 @@ fi""")
                 log = call(INU, "session", "export", result["workspace"])
                 assert "/bin/cat" not in log and "original" not in log
             check("truncated or ambiguous model action", tools_executed=0)
-            recovered = subprocess.run([INU, "--local", GLIMMER, "--reasoning", "auto", "--progress",
+            recovered = subprocess.run([INU, "--local", GLIMMER, "--reasoning", "auto", "--progress", "--trace",
                                         "-p", "auto recovery"], cwd=project, env=local, text=True,
                                        capture_output=True, timeout=30, check=True)
             assert recovered.stdout == "recovered"
             assert recovered.stderr.count("Glimmer prefill 17 ms, reasoning 35 ms, answer 9 ms") == 3
+            workspace = recovered.stderr.split("inu: session ")[1].splitlines()[0]
+            trace = call(INU, "session", "trace", workspace)
+            turns = list(map(json.loads, trace.splitlines()))
+            assert [t["action"] for t in turns] == ["tool", "tool", "final"]
+            assert [t["effort"] for t in turns] == ["default", "medium", "default"]
+            assert "omit this field" not in trace and "auto recovery" not in trace
+            assert "elapsed_ms" not in call(INU, "session", "export", workspace)
+            call(INU, "--local", "fixture", "--trace", "-p", "wrong model", code=2)
+            check("separate per-turn phase trace", turns=len(turns))
             check("auto reasoning", sequence=["direct", "medium", "direct"])
             coordinator = scratch / "coordinator"
             coordinator.write_text("""#!/usr/bin/env python3
