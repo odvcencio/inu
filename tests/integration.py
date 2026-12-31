@@ -79,7 +79,10 @@ class Chat(BaseHTTPRequestHandler):
             choices.append(choice)
         if history["prompt"] == "broken":
             choice["message"]["content"] = '{"argv":["/bin/cat"'
-        response = json.dumps({"choices": choices}).encode()
+        payload = {"choices": choices}
+        if history["prompt"] == "auto recovery":
+            payload["timings"] = {"prefill_ms": 17, "reasoning_ms": 35, "answer_ms": 9}
+        response = json.dumps(payload).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(response)))
         self.end_headers()
@@ -223,7 +226,11 @@ fi""")
                 log = call(INU, "session", "export", result["workspace"])
                 assert "/bin/cat" not in log and "original" not in log
             check("truncated or ambiguous model action", tools_executed=0)
-            assert call(INU, "--local", GLIMMER, "--reasoning", "auto", "-p", "auto recovery", env=local) == "recovered"
+            recovered = subprocess.run([INU, "--local", GLIMMER, "--reasoning", "auto", "--progress",
+                                        "-p", "auto recovery"], cwd=project, env=local, text=True,
+                                       capture_output=True, timeout=30, check=True)
+            assert recovered.stdout == "recovered"
+            assert recovered.stderr.count("Glimmer prefill 17 ms, reasoning 35 ms, answer 9 ms") == 3
             check("auto reasoning", sequence=["direct", "medium", "direct"])
             log = "start:" + "犬" * 18000 + ":failed at line 372"
             (project / "build.txt").write_text(log)

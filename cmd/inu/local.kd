@@ -171,6 +171,16 @@ func localDecision(cfg: &Config, space: str, history: []u8) -> bool uses /env:ro
             let outputCount = json.ReadU64(value(usage, "completion_tokens")) ?? 0u64
             eprintln("inu: tokens {} prompt ({} cached), {} completion ({} reasoning)", inputCount, reused, outputCount, reasoning)
         }
+        let timing = value(reply.body, "timings")
+        if glimmer(cfg) && timing.len > 0 {
+            let prefill = json.ReadU64(value(timing, "prefill_ms")) ?? 0u64
+            let reasoning = json.ReadU64(value(timing, "reasoning_ms")) ?? 0u64
+            let answerMs = value(timing, "answer_ms")
+            if answerMs.len > 0 {
+                let elapsed = json.ReadU64(answerMs) ?? 0u64
+                eprintln("inu: Glimmer prefill {} ms, reasoning {} ms, answer {} ms", prefill, reasoning, elapsed)
+            }
+        }
     }
     var choices = json.NewArrIter(value(reply.body, "choices")) ?? json.ArrIter.{  }
     if choices.data.len == 0 {
