@@ -41,6 +41,9 @@ def worker(report, name):
     return json.loads(raw)
 
 
+GLIMMER = "muse-glimmer-1.5-30b-nvfp4"
+
+
 class Chat(BaseHTTPRequestHandler):
     requests = []
 
@@ -49,10 +52,22 @@ class Chat(BaseHTTPRequestHandler):
 
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        assert self.path == "/v1/chat/completions" and req["model"] == "fixture"
+        assert self.path == "/v1/chat/completions" and req["model"] in ("fixture", GLIMMER)
         history = json.loads(req["messages"][-1]["content"])
         self.requests.append(history)
-        if history["steps"]:
+        if req["model"] == GLIMMER:
+            assert req["prompt_cache_key"] == history["workspace"]
+            if history["prompt"] == "auto recovery":
+                last = history["steps"][-1] if history["steps"] else {}
+                assert req.get("reasoning_effort") == ("medium" if last.get("exit_code") else None)
+            else:
+                assert req["reasoning_effort"] == "medium"
+
+        if history["prompt"] == "auto recovery":
+            reply = [{"argv": ["/bin/false"]}, {"argv": ["/bin/true"]}, {"final":"recovered"}][len(history["steps"])]
+        elif history["prompt"] == "find the failure":
+            reply = {"final": "observed"} if history["steps"] else {"argv": ["/bin/cat", "build.txt"]}
+        elif history["steps"]:
             reply = {"final": history["steps"][-1]["output"]}
         else:
             reply = {"argv": ["/bin/cat", "input"]}
@@ -208,6 +223,26 @@ fi""")
                 log = call(INU, "session", "export", result["workspace"])
                 assert "/bin/cat" not in log and "original" not in log
             check("truncated or ambiguous model action", tools_executed=0)
+            assert call(INU, "--local", GLIMMER, "--reasoning", "auto", "-p", "auto recovery", env=local) == "recovered"
+            check("auto reasoning", sequence=["direct", "medium", "direct"])
+            log = "start:" + "犬" * 18000 + ":failed at line 372"
+            (project / "build.txt").write_text(log)
+            cfg = ("--local", GLIMMER, "--reasoning", "medium", "--json")
+            reply = json.loads(call(INU, *cfg, "-p", "find the failure", env=local))
+            step = Chat.requests[-1]["steps"][-1]
+            assert step["output"].startswith("start:") and step["output"].endswith("failed at line 372")
+            assert 50000 < step["output_omitted_bytes"] < 54000
+            assert step["argv"] == ["/bin/cat", "build.txt"] and step["exit_code"] == 0
+            records = call(INU, "session", "export", reply["workspace"]).splitlines()
+            assert json.loads(records[1])["output"] == log
+            check("short model evidence and complete journal", omitted=step["output_omitted_bytes"])
+            session = reply["workspace"]
+            updates = json.dumps({"argv": ["/bin/cat", "build.txt"]}) + "\n"
+            call(INU, "resume", session, "--stdio", "-p", "keep this follow-up", data=updates*6+done)
+            call(INU, "resume", session, *cfg, env=local)
+            assert Chat.requests[-1]["earlier_steps_omitted"]
+            assert Chat.requests[-1]["steps"][0] == {"user":"keep this follow-up"}
+            check("latest follow-up survives tool rollover")
         finally:
             server.shutdown()
             thread.join()
@@ -218,7 +253,11 @@ fi""")
         call(INU, "swarm", "--emit", "--local", "fixture", "--peer", peer, data=first, code=2)
     peer = "100.64.0.1:8421"
     call(INU, "run", "--stdio", "--peer", peer, data=first, code=2)
-    private = call(INU, "swarm", "--emit", "--local", "fixture", "--peer", peer, data=first + second)
+    call(INU, "run", "--stdio", "--reasoning", "high", data=first, code=2)
+    call(INU, "run", "--local", GLIMMER, "--reasoning", "invalid", data=first, code=2)
+    private = call(INU, "swarm", "--emit", "--local", GLIMMER, "--peer", peer,
+                   "--reasoning", "low", data=first + second)
+    assert private.count('"--reasoning", "low"') == 2
     assert private.count('"--peer", "100.64.0.1:8421"') == 2
     (scratch / "private.eus").write_text(private)
     call("eusocia","check",scratch / "private.eus")

@@ -36,6 +36,9 @@ func step(b: &mut text.StringBuilder, cfg: &Config, exe: str, t: &Task) -> bool 
     if cfg.peer.len > 0 && (!b.Append("\", \"--peer\", \"") || !b.Append(cfg.peer)) {
         return false
     }
+    if cfg.effort.len > 0 && (!b.Append("\", \"--reasoning\", \"") || !b.Append(cfg.effort)) {
+        return false
+    }
     if cfg.maxArg.len > 0 && (!b.Append("\", \"--max-tool-calls\", \"") || !b.Append(cfg.maxArg)) {
         return false
     }

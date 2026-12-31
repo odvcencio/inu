@@ -1,0 +1,140 @@
+pkg main
+
+import (
+    std.json
+    std.text
+)
+
+// Build a short model view without changing the durable journal or the
+// controller protocol. Preserve command, exit status and verification flags.
+var recent: [12288]u8
+
+var viewLine: [65536]u8
+
+var toolText: [65537]u8
+
+var sample: [4096]u8
+
+func excerpt(line: []u8) -> []u8 {
+    if line.len <= 3072 {
+        return line
+    }
+    let span = json.Field(line, b"output") ?? json.JsonSpan.{  }
+    if span.end <= span.start {
+        return line
+    }
+    let out = json.UnescapeString(line[span.start..span.end], toolText[..]) ?? b""
+    if out.len < 2 {
+        return line
+    }
+    // Scale the sample down for heavily escaped output.
+    var width = 3072usize
+    if span.end - span.start > out.len * 2 {
+        width = 768
+    }
+    if out.len <= width {
+        return line
+    }
+    var left = width / 3
+    var right = out.len - (width - left)
+    while left > 0 && (out[left] & 192) == 128 {
+        left -= 1
+    }
+    while right < out.len && (out[right] & 192) == 128 {
+        right += 1
+    }
+    var b = text.NewStringBuilder(sample[..])
+    if !b.Append(out[..left].as_str()) || !b.Append("\n[... middle omitted ...]\n") || !b.Append(out[right..].as_str()) {
+        return b""
+    }
+    var head = text.NewStringBuilder(viewLine[..])
+    if !head.Append(line[..span.start].as_str()) {
+        return b""
+    }
+    let at = head.Len()
+    var w = json.JsonInit(viewLine.len - at)
+    json.StrVal(&mut w, viewLine[at..], b.Bytes())
+    let encoded = json.JsonText(&w, viewLine[at..]) ?? b""
+    if encoded.len == 0 {
+        return b""
+    }
+    var tail = text.NewStringBuilder(viewLine[at + encoded.len..])
+    if !tail.Append(",\"output_omitted_bytes\":") || !tail.AppendU64((right - left) as u64) || !tail.Append(line[span.end..].as_str()) {
+        return b""
+    }
+    return viewLine[..at + encoded.len + tail.Len()]
+}
+
+// Walk newest first. Keep the latest user update even if it precedes the
+// retained steps. No model sees an incomplete JSON record.
+func localSteps(data: []u8, w: &mut json.JsonBuf) -> []u8 {
+    var end = data.len
+    var at = recent.len
+    var haveUser = false
+    var omitted = false
+    var pinned = b""
+    while end > 0 {
+        var start = end - 1
+        while start > 0 && data[start - 1] != 10 {
+            start -= 1
+        }
+        let line = data[start..end - 1]
+        if line.len == 0 {
+            return b""
+        }
+        let update = line.len >= 8 && line[..8].as_str() == "{\"user\":"
+        if !omitted {
+            let part = excerpt(line)
+            if part.len == 0 {
+                return b""
+            }
+            if part.len >= at {
+                omitted = true
+            } else {
+                if at < recent.len {
+                    at -= 1
+                    recent[at] = 44
+                }
+                at -= part.len
+                for i in 0..part.len {
+                    recent[at + i] = part[i]
+                }
+                if update {
+                    haveUser = true
+                }
+            }
+        }
+        if omitted {
+            if haveUser {
+                break
+            }
+            if update {
+                pinned = line
+                break
+            }
+        }
+        end = start
+    }
+    if omitted {
+        json.Key(w, transcript[..], b"earlier_steps_omitted")
+        json.BoolVal(w, transcript[..], true)
+    }
+    json.Key(w, transcript[..], b"steps")
+    json.ArrBegin(w, transcript[..])
+    if w.overflow {
+        return b""
+    }
+    var tail = text.NewStringBuilder(transcript[w.pos..])
+    if pinned.len > 0 {
+        if !tail.Append(pinned.as_str()) {
+            return b""
+        }
+        if at < recent.len && !tail.Append(",") {
+            return b""
+        }
+    }
+    if !tail.Append(recent[at..].as_str()) || !tail.Append("]}") {
+        return b""
+    }
+    return transcript[..w.pos + tail.Len()]
+}

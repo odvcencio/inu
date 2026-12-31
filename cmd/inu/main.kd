@@ -10,6 +10,7 @@ struct Config {
     mode: str,
     driver: str,
     peer: str,
+    effort: str,
     backend: str,
     emit: bool,
     report: bool,
@@ -61,6 +62,8 @@ func usage() uses /io/stdout:wo {
 
         --local uses chat completions on 127.0.0.1 (INU_PORT, default 11434).
         --peer IP:PORT sends --local requests to an explicit tailnet IPv4 peer.
+        --reasoning auto|low|medium|high|xhigh enables local model reasoning.
+        Auto uses medium for planning, review and failed commands.
         --harness accepts an executable that reads a prompt on stdin.
         --model accepts a JSON decision adapter for the native tool loop.
         Both run in a new offline Cells workspace. Use absolute paths.
@@ -166,14 +169,14 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
             return 0
         }
         if arg == "--version" {
-            println("inu 0.3.0")
+            println("inu 0.4.0")
             return 0
         }
         if arg == "doctor" {
             return doctor()
         }
         if arg == "info" {
-            println("inu 0.3.0   Cells tier 1   network none   tool budget off   session deadline off")
+            println("inu 0.4.0   Cells tier 1   network none   tool budget off   session deadline off")
             println("session root {}", stateDir())
             return 0
         }
@@ -246,6 +249,11 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
                 return failUsage("verification command too long")
             }
             cfg.verification = v
+        } else if flag == "--reasoning" && cfg.effort.len == 0 && cfg.mode != "assign" {
+            if v != "auto" && v != "low" && v != "medium" && v != "high" && v != "xhigh" {
+                return failUsage("expected auto, low, medium, high or xhigh for --reasoning")
+            }
+            cfg.effort = v
         } else if flag == "--peer" && cfg.peer.len == 0 && cfg.mode != "assign" {
             if !validPeer(v) {
                 return failUsage("expected tailnet IPv4:port, e.g. 100.64.0.1:8421")
@@ -287,6 +295,9 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
         } else {
             return failUsage("invalid or repeated option. See inu --help")
         }
+    }
+    if cfg.effort.len > 0 && cfg.backend != "--local" {
+        return failUsage("--reasoning requires --local MODEL")
     }
     if cfg.peer.len > 0 && cfg.backend != "--local" {
         return failUsage("--peer requires --local MODEL")

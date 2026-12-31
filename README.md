@@ -33,7 +33,19 @@ inu assign maple -p 'Add a regression test for an empty task and run it.' |
   inu run --local my-model --json
 ```
 
-The supervisor sends the prompt and previous tool results to that loopback endpoint. Choose a server you trust with the project data. Inu requests one JSON action at a time and executes each tool through Cells. A tool failure is visible to the model. A failed launch or invalid response leaves a session you can inspect and resume. Add `--verify 'python3 check.py'` to require a successful check before accepting a final answer. Inu runs this command inside the same cell, records its result and sends failures back to the model.
+The supervisor sends the prompt and previous tool results to the selected endpoint. Choose a server you trust with the project data. Inu requests one JSON action at a time and executes each tool through Cells. A tool failure is visible to the model. A failed launch or invalid response leaves a session you can inspect and resume. Add `--verify 'python3 check.py'` to require a successful check before accepting a final answer. Inu runs this command inside the same cell, records its result and sends failures back to the model.
+
+## Choose how much reasoning to use
+
+For a Glimmer server, try automatic reasoning first on a multi-step task.
+
+    inu run --local muse-glimmer-1.5-30b-nvfp4 --reasoning auto --progress
+
+Without `--reasoning`, Inu leaves the choice to the server. The native Glimmer server answers directly by default. `auto` asks for medium reasoning during planning and review, and after the latest command fails. It goes back to the server default after a successful command. Use `low`, `medium`, `high` or `xhigh` to request a fixed effort on every turn. Extra reasoning takes time and consumes context. These options also work with `swarm` and require `--local`. Other models must support the requested effort.
+
+With `--progress`, Inu shows prompt, cached, completion and reasoning token counts when the server supplies usage. A Glimmer worker uses its Cells workspace ID as a prompt cache key. Alternating workers can reuse matching prompt prefixes without mixing their sessions. The server processes one request at a time.
+
+For Glimmer, Inu sends a 12 KiB window of recent steps plus the assignment and retains the latest user follow-up when it falls outside that window. Long tool output keeps the beginning and end, with `output_omitted_bytes` recording the size of the gap. Use a focused command to inspect any missing lines. The journal keeps the original captured tool results. The stdio protocol and other models keep their existing context window.
 
 ## Keep working in the same cell
 
