@@ -1,0 +1,108 @@
+pkg main
+
+import (
+    std.fs as stdfs
+    std.text
+)
+
+// A real edit in a throwaway Cell. Keep the independent input out of the
+// project until the worker has finished and the visible tests have passed.
+const broken: str = """
+    pkg demo
+    func countRuns(items: []u8) -> usize {
+        return items.len
+    }
+    """
+
+const checks: str = """
+    pkg demo
+    func main() -> i32 uses /io/stdout:wo {
+        if os.argc() == 2 {
+            println("{}", countRuns(os.argv(1).bytes()))
+            return 0
+        }
+        assert(countRuns(b"") == 0)
+        assert(countRuns(b"x") == 1)
+        assert(countRuns(b"aaba") == 3)
+        assert(countRuns(b"abbba") == 3)
+        println("four checks passed")
+        return 0
+    }
+    """
+
+const verifyEdit: str = "TMPDIR=$PWD ./kuda build -o trial counter.kd check.kd && ./trial"
+
+func cellRead(space: str, command: str) -> str uses /proc:exec, /io/stderr:wo {
+    let args = ["cells", "ws", "run", "--tier=1", "--min-tier=1", "--network=none", "--timeout", "3600000", space, "--", "/bin/sh", "-c", command]
+    return run(args[..], b"").as_str()
+}
+
+func verifyHistory(space: str) -> bool uses /proc:exec, /io/stderr:wo, /io/stdout:wo {
+    let args = [bin, "session", "export", space]
+    var journal = run(args[..], b"")
+    var passed = false
+    while journal.len > 0 {
+        let (line, tail) = text.Cut(journal, 10) ?? (journal, b"")
+        journal = tail
+        println("{}", line.as_str())
+        if get(line, "verification").as_str() == "true" {
+            var out: [256]u8
+            passed = get(line, "exit_code").as_str() == "0" && matches(readString(line, "output", out), "four checks passed")
+        }
+    }
+    return passed
+}
+
+func edit() -> bool uses /env:ro, /proc:exec, /fs:rw, /io/stderr:wo, /io/stdout:wo {
+    var compiler = os.env("INU_KUDA") ?? ""
+    var path: [1024]u8
+    var size: usize
+    if compiler == "" {
+        let find = ["kuda"]
+        let found = proc.run("/usr/bin/which", find[..], b"", path, &mut size, 0)
+        if found.err != 0 || found.val != 0 || size >= path.len {
+            return false
+        }
+        compiler = text.TrimAscii(path[..size]).as_str()
+    }
+    var reference: [64]u8
+    if !compiler.starts_with("/") || (stdfs.Sha256File(compiler, reference) ?? 0usize) != 64 {
+        return false
+    }
+    var dest: [1100]u8
+    let destFile = format(dest, "{}/kuda", project) ?? ""
+    let install = ["-m", "0555", compiler, destFile]
+    let copied = proc.run("/usr/bin/install", install[..], b"", outputBuf, &mut size, 0)
+    if copied.err != 0 || copied.val != 0 || !fixture("counter.kd", broken.bytes()) || !fixture("check.kd", checks.bytes()) {
+        return false
+    }
+    let job = b"{\"name\":\"birch\",\"prompt\":\"Fix countRuns in counter.kd. Count contiguous runs of equal bytes. Edit only counter.kd. Inspect the source and check.kd first. Run the tests with /bin/sh -c and the command TMPDIR=$PWD ./kuda build -o trial counter.kd check.kd && ./trial. Verify the fix before finishing.\"}\n"
+    let args = [bin, "run", "--json", "--local", model, "--trace", "--verify", verifyEdit]
+    let answer = launch(args[..], job)
+    var sid: [128]u8
+    let space = readString(answer, "workspace", sid)
+    println("{}", answer.as_str())
+    if space == "" || get(answer, "exit_code").as_str() != "0" || !verifyHistory(space) {
+        return false
+    }
+    var original: [1100]u8
+    let base = fs.mmap_ro(format(original, "{}/counter.kd", project) ?? "")
+    if base.err != 0 {
+        return false
+    }
+    defer fs.munmap(base.val)
+    if base.val.as_str() != broken || cellRead(space, "/bin/cat check.kd") != checks {
+        return false
+    }
+    if !cellRead(space, "/usr/bin/sha256sum kuda").starts_with(reference[..].as_str()) {
+        return false
+    }
+    let changed = cellRead(space, "/bin/cat counter.kd")
+    if changed == "" || changed == broken {
+        return false
+    }
+    println("{}", changed)
+    let hidden = cellRead(space, "TMPDIR=$PWD ./kuda build -o independent counter.kd check.kd && ./independent abbcccbba")
+    println("Held-out answer {}", hidden)
+    return matches(hidden, "5")
+}

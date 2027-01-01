@@ -1,0 +1,49 @@
+pkg main
+
+import std.json
+
+func testView(log: str) -> []u8 {
+    var w = json.JsonInit(transcript.len)
+    json.ObjBegin(&mut w, transcript[..])
+    return localSteps(log.bytes(), &mut w)
+}
+
+test "Glimmer summarizes an identical tail and preserves earlier steps" {
+    let body = testView("""
+        {"argv":["/bin/true"],"exit_code":0}
+        {"user":"repeat"}
+        {"argv":["/bin/true"],"exit_code":0}
+        {"argv":["/bin/true"],"exit_code":0}
+        {"argv":["/bin/true"],"exit_code":0}
+
+        """)
+    assert(value(body, "consecutive_identical_results").as_str() == "3")
+    assert(str.contains(value(body, "inu_feedback").as_str(), "succeeded"))
+    assert(value(body, "steps").as_str() == "[{\"argv\":[\"/bin/true\"],\"exit_code\":0},{\"user\":\"repeat\"},{\"argv\":[\"/bin/true\"],\"exit_code\":0}]")
+}
+
+test "changed output or a user update ends the run" {
+    let changed = testView("""
+        {"argv":["/bin/cat","a"],"exit_code":0,"output":"x"}
+        {"argv":["/bin/cat","a"],"exit_code":0,"output":"y"}
+
+        """)
+    assert(value(changed, "inu_feedback").len == 0)
+    assert(value(changed, "consecutive_identical_results").len == 0)
+    assert(str.contains(value(changed, "steps").as_str(), "\"x\""))
+    assert(str.contains(value(changed, "steps").as_str(), "\"y\""))
+    let update = testView("{\"user\":\"again\"}\n{\"user\":\"again\"}\n")
+    assert(update.as_str() == "{\"steps\":[{\"user\":\"again\"},{\"user\":\"again\"}]}")
+    assert(testView("").as_str() == "{\"steps\":[]}")
+}
+
+test "a printed number does not turn a failed Kuda action into a success" {
+    let body = testView("{\"kuda\":\"return 24\",\"exit_code\":24,\"output\":\"24\\n\"}\n")
+    assert(str.contains(value(body, "inu_feedback").as_str(), "exit code"))
+    assert(value(body, "consecutive_identical_results").len == 0)
+    let ok = testView("{\"kuda\":\"println(24)\",\"exit_code\":0}\n")
+    assert(value(ok, "inu_feedback").len == 0)
+    let failure = testView("{\"argv\":[\"/bin/false\"],\"exit_code\":1}\n{\"argv\":[\"/bin/false\"],\"exit_code\":1}\n")
+    assert(value(failure, "consecutive_identical_results").as_str() == "2")
+    assert(str.contains(value(failure, "inu_feedback").as_str(), "failed"))
+}

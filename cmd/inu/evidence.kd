@@ -73,6 +73,11 @@ func localSteps(data: []u8, w: &mut json.JsonBuf) -> []u8 {
     var haveUser = false
     var omitted = false
     var pinned = b""
+    // Collapse only a consecutive run of identical tool records at the
+    // end of the Glimmer view. Every call stays in the journal.
+    var latest = b""
+    var repeats = 0usize
+    var same = true
     while end > 0 {
         var start = end - 1
         while start > 0 && data[start - 1] != 10 {
@@ -81,6 +86,18 @@ func localSteps(data: []u8, w: &mut json.JsonBuf) -> []u8 {
         let line = data[start..end - 1]
         if line.len == 0 {
             return b""
+        }
+        if end == data.len {
+            if value(line, "exit_code").len > 0 && (value(line, "argv").len > 0 || value(line, "kuda").len > 0) {
+                latest = line
+                repeats = 1
+            }
+        } else if same && repeats > 0 && line.as_str() == latest.as_str() {
+            repeats += 1
+            end = start
+            continue
+        } else {
+            same = false
         }
         let update = line.len >= 8 && line[..8].as_str() == "{\"user\":"
         if !omitted {
@@ -133,8 +150,31 @@ func localSteps(data: []u8, w: &mut json.JsonBuf) -> []u8 {
             return b""
         }
     }
-    if !tail.Append(recent[at..].as_str()) || !tail.Append("]}") {
+    if !tail.Append(recent[at..].as_str()) {
         return b""
     }
-    return transcript[..w.pos + tail.Len()]
+    w.pos += tail.Len()
+    json.ArrEnd(w, transcript[..])
+    if repeats > 1 {
+        json.Key(w, transcript[..], b"consecutive_identical_results")
+        json.U64Val(w, transcript[..], repeats as u64)
+    }
+    if repeats > 0 {
+        let failed = value(latest, "exit_code").as_str() != "0"
+        var hint = ""
+        if failed && value(latest, "kuda").len > 0 {
+            hint = "The Kuda action failed. Fix and rerun the script. Print results with println and omit the return statement. Returning a number sets the process exit code."
+        } else if repeats > 1 {
+            if failed {
+                hint = "This command just failed repeatedly with the same output. Check the cause and try a different action."
+            } else {
+                hint = "The same command just succeeded repeatedly with identical output. If the task is complete, send the final answer now. Inu will run any required verification. Otherwise take the next distinct step."
+            }
+        }
+        if hint != "" {
+            field(w, transcript[..], "inu_feedback", hint)
+        }
+    }
+    json.ObjEnd(w, transcript[..])
+    return json.JsonText(w, transcript[..]) ?? b""
 }

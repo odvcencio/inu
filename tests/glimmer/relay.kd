@@ -1,0 +1,211 @@
+pkg main
+
+import (
+    std.json
+    std.text
+)
+
+// The runner doubles as the coordinator. Store each event under a private
+// state directory outside both workers' filesystems. Rename publishes a
+// complete ask before we wait for the other worker's message.
+var wire: [65536]u8
+
+var stages: [4]str = ["start", "tool", "ask", "final"]
+
+func eventFile(folder: str, worker: str, index: usize, mut buf: []mut u8) -> str {
+    return format(buf, "{}/{}.{}", folder, worker, stages[index]) ?? ""
+}
+
+func respond() -> i32 uses /env:ro, /io/stdin:ro, /io/stdout:wo, /fs:rw, /clock:ro {
+    let folder = os.env("CELLS_STATE_DIR") ?? ""
+    if !str.contains(folder, "/inu-live.") || !folder.ends_with("/state") {
+        return 2
+    }
+    var n: usize
+    while n < wire.len {
+        let r = io.read_stdin_some(wire[n..]) ?? 0usize
+        if r == 0 {
+            break
+        }
+        n += r
+    }
+    if n == 0 || n == wire.len {
+        return 2
+    }
+    let event = wire[..n]
+    var label: [32]u8
+    var kind: [32]u8
+    let name = readString(event, "name", label)
+    if name != "birch" && name != "cedar" {
+        return 2
+    }
+    let other = if name == "birch" {
+        "cedar"
+    } else {
+        "birch"
+    }
+    let action = readString(event, "event", kind)
+    var index = stages.len
+    for j in 0..stages.len {
+        if action == stages[j] {
+            index = j
+        }
+    }
+    if index == stages.len {
+        return 2
+    }
+    var here: [1152]u8
+    var temp: [1200]u8
+    var before: [1152]u8
+    let dest = eventFile(folder, name, index, here)
+    if fs.exists(dest) || (index > 0 && !fs.exists(eventFile(folder, name, index - 1, before))) {
+        return 3
+    }
+    if action == "ask" {
+        var question: [64]u8
+        let value = text.TrimAscii(readString(event, "message", question).bytes())
+        if value.as_str() != (if name == "birch" {
+            "17"
+        } else {
+            "26"
+        }
+        ) {
+            return 4
+        }
+    }
+    let file = format(temp, "{}.tmp", dest) ?? ""
+    if (fs.write_file(file, event) ?? 0usize) != n || fs.rename(file, dest).err != 0 {
+        return 5
+    }
+    if action != "ask" {
+        println("{\"continue\":true}")
+        return 0
+    }
+    let path = eventFile(folder, other, index, before)
+    let start = clock.mono_ns()
+    while !fs.exists(path) {
+        // Limit only this two-party test rendezvous. Never time out a
+        // model request, swarm worker or tool on behalf of Inu.
+        if clock.mono_ns() - start > 90000000000u64 {
+            return 6
+        }
+        clock.sleep_ms(50)
+    }
+    let msg = fs.mmap_ro(path)
+    if msg.err != 0 {
+        return 7
+    }
+    defer fs.munmap(msg.val)
+    var answer: [64]u8
+    let theirs = text.TrimAscii(readString(msg.val, "message", answer).bytes()).as_str()
+    if theirs != "17" && theirs != "26" {
+        return 7
+    }
+    let op = if name == "birch" {
+        "sum of both numbers"
+    } else {
+        "positive difference between both numbers"
+    }
+    print("{\"reply\":\"The other worker sent ")
+    print("{}. Compute the {}", theirs, op)
+    println(" and finish now with only that integer as final.\"}")
+    return 0
+}
+
+func worker(runData: []u8, name: str, expected: str, mut sid: []mut u8) -> str uses /fs:ro, /io/stdout:wo {
+    var key: [64]u8
+    var reply: [65536]u8
+    let slot = format(key, "root.inu.{}", name) ?? ""
+    let result = get(get(runData, "outputs"), slot)
+    var encoded = result
+    if get(result, "string").len == 0 {
+        encoded = get(get(result, "map"), "stdout")
+    }
+    let value = readString(encoded, "string", reply).bytes()
+    var answer: [256]u8
+    if text.TrimAscii(readString(value, "output", answer).bytes()).as_str() != expected {
+        return ""
+    }
+    let space = readString(value, "workspace", sid)
+    if space == "" || get(value, "exit_code").as_str() != "0" {
+        return ""
+    }
+    var shared = false
+    for j in 0..stages.len {
+        var path: [1152]u8
+        let message = fs.mmap_ro(eventFile(state["CELLS_STATE_DIR=".len..], name, j, path))
+        if message.err != 0 {
+            return ""
+        }
+        defer fs.munmap(message.val)
+        let event = message.val
+        var id: [128]u8
+        var tag: [32]u8
+        if readString(event, "workspace", id) != space || readString(event, "event", tag) != stages[j] {
+            return ""
+        }
+        if j == 1 && get(event, "exit_code").as_str() != "0" {
+            return ""
+        }
+        if (json.ReadU64(get(event, "batched_steps")) ?? 0u64) > 0 && (json.ReadU64(get(event, "peak_batch")) ?? 0u64) >= 2 {
+            shared = true
+        }
+        println("{}", event.as_str())
+    }
+    if !shared {
+        return ""
+    }
+    return space
+}
+
+func checkTrace(space: str) -> bool uses /proc:exec, /io/stderr:wo, /io/stdout:wo {
+    let cmd = [bin, "session", "trace", space]
+    var log = run(cmd[..], b"")
+    for j in 1..stages.len {
+        let (line, tail) = text.Cut(log, 10) ?? (log, b"")
+        var action: [32]u8
+        if readString(line, "action", action) != stages[j] {
+            return false
+        }
+        println("{}", line.as_str())
+        log = tail
+    }
+    return log.len == 0
+}
+
+func swarm() -> bool uses /fs:rw, /proc:exec, /io/stderr:wo, /io/stdout:wo {
+    if !fixture("birch", b"17\n") || !fixture("cedar", b"26\n") {
+        return false
+    }
+    var jobs: [8192]u8
+    var count: usize
+    let names = ["birch", "cedar"]
+    for name in names {
+        var ask: [1024]u8
+        let prompt = format(ask, "First use /bin/cat to read the file named {}. Next send the file value to the coordinator using ", name) ?? ""
+        var textBuf: [2048]u8
+        var b = text.NewStringBuilder(textBuf)
+        if !b.Append(prompt) || !b.Append("{\"ask\":\"NUMBER\"} replacing NUMBER with just the integer. Wait for its reply before giving a final answer. Follow its instructions.") {
+            return false
+        }
+        let assign = [bin, "assign", name, "-p", b.String()]
+        let request = run(assign[..], b"")
+        if request.len == 0 || count + request.len > jobs.len {
+            return false
+        }
+        for c in request {
+            jobs[count] = c
+            count += 1
+        }
+    }
+    let args = [bin, "swarm", "--trace", "--local", model, "--coordinator", runner]
+    let report = launch(args[..], jobs[..count])
+    if get(report, "succeeded").as_str() != "true" {
+        return false
+    }
+    var a: [128]u8
+    var b: [128]u8
+    let left = worker(report, "birch", "43", a)
+    let right = worker(report, "cedar", "9", b)
+    return left != "" && right != "" && left != right && checkTrace(left) && checkTrace(right)
+}

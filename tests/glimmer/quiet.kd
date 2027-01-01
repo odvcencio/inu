@@ -1,0 +1,85 @@
+pkg main
+
+import (
+    std.fs as stdfs
+    std.http
+)
+
+// The mock model accepts a single request over loopback. Withhold all bytes
+// for longer than two minutes, then send a complete, valid final response.
+func delayedReply(server: &http.Listener) -> bool uses /net:rw, /clock:ro {
+    let fd = server.AcceptClient(30000) ?? -1i32
+    if fd < 0 {
+        return false
+    }
+    defer net.close(fd)
+    var buf: [65536]u8
+    let req = http.Receive(fd, buf, 30000) ?? http.Request.{  }
+    if req.path.as_str() != "/v1/chat/completions" || get(req.body, "model").as_str() != "\"delay\"" {
+        return false
+    }
+    let start = clock.mono_ns()
+    clock.sleep_ms(126000)
+    if clock.mono_ns() - start < 126000000000u64 {
+        return false
+    }
+    return http.WriteJSON(fd, 200, b"{\"choices\":[{\"message\":{\"content\":\"{\\\"final\\\":\\\"still here\\\"}\"}}]}")
+}
+
+func quiet() -> bool uses /env:ro, /fs:rw, /proc:exec, /clock:ro, /net:rw, /io/stdout:wo {
+    let server = http.Bind("127.0.0.1:0")
+    if server.err != 0 {
+        return false
+    }
+    let listener = server.val
+    defer listener.Close()
+    let port = listener.LocalPort() ?? 0u16
+    if port == 0 {
+        return false
+    }
+    var pathBuf: [16384]u8
+    var tmp: [1024]u8
+    var endpoint: [64]u8
+    var file: [1024]u8
+    let path = format(pathBuf, "PATH={}", os.env("PATH") ?? "") ?? ""
+    let temp = format(tmp, "TMPDIR={}", root) ?? ""
+    let service = format(endpoint, "INU_PORT={}", port) ?? ""
+    let log = format(file, "{}/answer.json", root) ?? ""
+    if path == "" || temp == "" || service == "" || log == "" {
+        return false
+    }
+    let args = ["--local", "delay", "--json", "-p", "quiet turn"]
+    let env = [path, temp, home, state, service]
+    let start = clock.mono_ns()
+    let child = proc.start(bin, args[..], env[..], project, "", log, log)
+    if child.err != 0 {
+        return false
+    }
+    let sent = delayedReply(&listener)
+    if !sent {
+        let _ = proc.kill(child.val, 15)
+    }
+    var status: i32
+    while true {
+        let r = proc.wait_nb(child.val, &mut status)
+        if r.err != 0 {
+            return false
+        }
+        if r.val {
+            break
+        }
+        clock.sleep_ms(10)
+    }
+    let ms = (clock.mono_ns() - start) / 1000000
+    let data = fs.mmap_ro(log)
+    if data.err != 0 {
+        return false
+    }
+    defer fs.munmap(data.val)
+    var digest: [64]u8
+    if (stdfs.Sha256File(bin, digest) ?? 0usize) != 64 {
+        return false
+    }
+    println("Inu {}. Elapsed {} ms. {}", digest[..].as_str(), ms, data.val.as_str())
+    return sent && ms >= 126000 && status == 0 && get(data.val, "exit_code").as_str() == "0" && get(data.val, "output").as_str() == "\"still here\""
+}

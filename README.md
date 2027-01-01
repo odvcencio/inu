@@ -33,7 +33,7 @@ inu assign maple -p 'Add a regression test for an empty task and run it.' |
   inu run --local my-model --json
 ```
 
-The supervisor sends the prompt and previous tool results to the selected endpoint. Choose a server you trust with the project data. Inu requests one JSON action at a time and executes each tool through Cells. A tool failure is visible to the model. A failed launch or invalid response leaves a session you can inspect and resume. Add `--verify 'python3 check.py'` to require a successful check before accepting a final answer. Inu runs this command inside the same cell, records its result and sends failures back to the model.
+The supervisor sends the prompt and previous tool results to the selected endpoint. Choose a server you trust with the project data. Inu requests one JSON action at a time and executes each tool through Cells. A tool failure is visible to the model. A failed launch or invalid response leaves a session you can inspect and resume. Add `--verify './check'` to require a successful check before accepting a final answer. Inu runs this command inside the same cell, records its result and sends failures back to the model.
 
 ## Choose how much reasoning to use
 
@@ -66,9 +66,18 @@ read-only and runs both compilation and execution in the task's offline
 Cell. The session records the source, exit code and output. Use
 `inu session export SESSION` to see them.
 
-To test the default against a running server, run
-`python3 tests/live_kuda.py --peer IP:8421`. The test asks for matching
-lines without naming a tool and checks the script, output and workspace diff.
+To test the default, build the Kuda test runner from the repository root.
+The `script` check asks for matching lines without naming a tool. It checks
+the script, exit code, final answer, trace and workspace diff.
+
+```sh
+kuda build -o dist/inu-live tests/glimmer
+INU_PORT=8421 dist/inu-live script
+```
+
+Use `--peer IP:PORT` instead of `INU_PORT` for a trusted tailnet server.
+The live checks use synthetic files and a private Cells state directory.
+They remove their workspaces after each run.
 
 ### Inspect a Glimmer turn
 
@@ -86,7 +95,7 @@ The session export contains the visible answers, tool results and coordinator ex
 
 For a swarm, add `--trace` to `inu swarm` and use the workspace ID from each worker’s result. Repeat the flag on resume to append new turns.
 
-For Glimmer, Inu sends a 12 KiB window of recent steps plus the assignment and retains the latest user follow-up when it falls outside that window. Long tool output keeps the beginning and end, with `output_omitted_bytes` recording the size of the gap. Use a focused command to inspect any missing lines. The journal keeps the original captured tool results. The stdio protocol and other models keep their existing context window.
+For Glimmer, Inu sends a 12 KiB window of recent steps plus the assignment and retains the latest user follow-up when it falls outside that window. Long tool output keeps the beginning and end, with `output_omitted_bytes` recording the size of the gap. Use a focused command to inspect any missing lines. When the most recent tool records are identical, Glimmer sees one copy and the count in `consecutive_identical_results`. The `inu_feedback` field flags repetitions and failed Kuda actions. It never stops the worker or skips a tool call. The journal keeps the original captured tool results. The stdio protocol and other models keep their existing context window.
 
 ## Keep working in the same cell
 
@@ -95,7 +104,7 @@ inu chat --local my-model --progress
 inu plan --local my-model -p 'Add a parser regression test.'
 inu session list
 inu session status SESSION
-inu execute SESSION --local my-model --verify 'python3 tests.py'
+inu execute SESSION --local my-model --verify './check'
 inu resume SESSION --local my-model -p 'Explain the final diff.'
 inu session export SESSION > history.jsonl
 ```
@@ -184,8 +193,9 @@ Return exactly one JSON object and exit successfully. Use `{"continue":true}` or
 A worker waits for each coordinator call. Avoid waiting on a dependent or queued worker. The following opt-in test uses two independent workers, a temporary host coordinator and a synthetic project. The coordinator passes each worker’s number to its peer. It checks both final answers and verifies that the server decoded them together. Run it with the parallel native Glimmer server on loopback, or add `--peer IP:PORT` for a trusted tailnet server.
 
 ```sh
-INU_PORT=8421 python3 tests/live_swarm.py
-INU_PORT=8421 python3 tests/live_swarm.py --reasoning medium
+kuda build -o dist/inu-live tests/glimmer
+INU_PORT=8421 dist/inu-live swarm
+INU_PORT=8421 dist/inu-live swarm --reasoning medium
 ```
 
 ## Review and keep changes
@@ -199,7 +209,7 @@ Every tool and adapter uses `cells ws run --tier=1 --min-tier=1 --network=none`.
 
 ## Limits and verification
 
-Inu 0.2.0 targets Linux. No session deadline, spend cap or tool count is imposed by default.
+Inu targets Linux. No session deadline, spend cap or tool count is imposed by default.
 
 | Control | Behavior |
 | --- | --- |
@@ -212,16 +222,33 @@ Inu 0.2.0 targets Linux. No session deadline, spend cap or tool count is imposed
 
 Prompts accept up to 8 KiB of UTF-8. Batches accept 256 KiB and 32 assignments. A command holds 24 arguments including the executable and 1,800 argument bytes. Cells returns up to 64 KiB per command. Inu flags possibly truncated tool output and omits binary content. Keep adapter replies below 64 KiB. Inspect oversized results in smaller pieces.
 
-Build with Kuda 0.21.0. To run the integration checks, use Python 3 with Linux Tier 1 Cells, Eusocia and permission to bind a loopback test socket.
+## Test Inu
+
+These checks were built with Kuda 0.30.0 on Linux. Build `dist/inu` as shown above. The `quiet` check uses a temporary loopback server that sends no response bytes for 126 seconds. You can run it without model weights.
 
 ```sh
 kuda check cmd/inu
 kuda lint cmd/inu
-python3 tests/integration.py
+kuda test --require-tests cmd/inu
+kuda check tests/glimmer
+kuda lint tests/glimmer
+kuda build -o dist/inu-live tests/glimmer
+dist/inu-live quiet
 ```
 
-The integration checks use real Cells and Eusocia processes with scripted decisions. They cover session recovery after a forced stop, lock contention, context rollover, verification, chat, dependency failures and isolation of edits. Run `python3 tests/long_wait.py` to exercise a silent 126-second local model turn.
+With Glimmer running on loopback, try two more tasks.
 
-To exercise an actual model, use `python3 tests/live.py --model MODEL` with a compatible chat server. The test defaults to loopback and accepts an explicit tailnet IPv4 address and port. It sends a synthetic two-file exercise and the resulting tool observations to the selected server. The test controller sets its own finite limits, then checks the changed function on a held-out input. It requires Python 3 in Cells.
+```sh
+INU_PORT=8421 dist/inu-live table --reasoning medium
+INU_PORT=8421 dist/inu-live edit --reasoning medium
+```
+
+The table check derives a rate from token counts and elapsed milliseconds. It includes an exact threshold and a final row with no newline. Both the script and the reply must give the right count, and the script must exit successfully. Try it without `--reasoning` to compare the server default.
+
+The edit check asks Glimmer to fix a Kuda function that counts runs of equal bytes. The test supplies a copy of your standalone compiler, verifies four examples, checks that the original file, compiler and tests stayed intact, then rebuilds and runs a separate input in the same offline Cell. The swarm test needs Eusocia. Its two-party coordinator waits at most 90 seconds for the second worker to ask a question.
+
+The older `python3 tests/integration.py` suite uses real Cells and Eusocia processes with scripted decisions. It covers session recovery after a forced stop, lock contention, context rollover, verification, chat, dependency failures and isolation of edits.
+
+For a separate Python exercise over the stdio protocol, use `python3 tests/live.py --model MODEL` with a compatible chat server. The test defaults to loopback and accepts an explicit tailnet IPv4 address and port. It sends a synthetic two-file exercise and the resulting tool observations to the selected server. The test controller sets its own finite limits, then checks the changed function on a held-out input. It requires Python 3 in Cells.
 
 Inu implements the CLI workflow. Buckley's rich TUI, browser control, editor protocols, provider routing, full tool catalog, Git commands and plugin system are still separate.

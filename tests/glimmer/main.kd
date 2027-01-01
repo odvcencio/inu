@@ -1,0 +1,311 @@
+pkg main
+
+import (
+    std.fs as stdfs
+    std.json
+    std.text
+)
+
+// Run from the repository root. Keep the task input, state and coordinator
+// files separate so the worker only sees the intended project files.
+var rootBuf: [1024]u8
+
+var projectBuf: [1024]u8
+
+var homeBuf: [1024]u8
+
+var stateBuf: [1024]u8
+
+var binBuf: [1024]u8
+
+var runnerBuf: [1024]u8
+
+var outputBuf: [2097152]u8
+
+var root: str
+
+var project: str
+
+var bin: str
+
+var runner: str
+
+var home: str
+
+var state: str
+
+var peer: str
+
+var reasoning: str
+
+const model: str = "muse-glimmer-1.5-30b-nvfp4"
+
+func get(data: []u8, name: str) -> []u8 {
+    let span = json.Field(data, name.bytes()) ?? json.JsonSpan.{  }
+    return data[span.start..span.end]
+}
+
+func readString(data: []u8, name: str, mut dst: []mut u8) -> str {
+    return (json.UnescapeString(get(data, name), dst) ?? b"").as_str()
+}
+
+func setup() -> bool uses /proc:exec, /fs:rw {
+    var cwdBuf: [800]u8
+    let dir = proc.cell_here(cwdBuf[..])
+    if dir.len == 0 || !dir.starts_with("/") || dir == "/" {
+        return false
+    }
+    bin = format(binBuf, "{}/dist/inu", dir) ?? ""
+    runner = format(runnerBuf, "{}/dist/inu-live", dir) ?? ""
+    if !fs.exists(bin) || !fs.exists(runner) {
+        return false
+    }
+    let args = ["-d", "-t", "inu-live.XXXXXXXXXXXX"]
+    var n: usize
+    let rc = proc.run("/usr/bin/mktemp", args[..], b"", rootBuf, &mut n, 0)
+    if rc.err != 0 || rc.val != 0 || n >= rootBuf.len {
+        return false
+    }
+    let folder = text.TrimAscii(rootBuf[..n]).as_str()
+    if !folder.starts_with("/") || !str.contains(folder, "/inu-live.") {
+        return false
+    }
+    root = folder
+    project = format(projectBuf, "{}/input", root) ?? ""
+    home = format(homeBuf, "HOME={}", root) ?? ""
+    state = format(stateBuf, "CELLS_STATE_DIR={}/state", root) ?? ""
+    return home != "" && state != "" && project != "" && fs.mkdir_all(project).err == 0
+}
+
+// Reads from the next command replace this result. Decode anything needed
+// later (for example the workspace ID) into an independent buffer first.
+func run(cmd: []str, input: []u8) -> []u8 uses /proc:exec, /io/stderr:wo {
+    var argv: [32]str
+    argv[0] = "-C"
+    argv[1] = project
+    argv[2] = home
+    argv[3] = state
+    argv[4] = "INU_LIVE_CALLBACK=1"
+    for j in 0..cmd.len {
+        argv[5 + j] = cmd[j]
+    }
+    var n: usize
+    let rc = proc.run("/usr/bin/env", argv[..5 + cmd.len], input, outputBuf, &mut n, 0)
+    if rc.err != 0 || rc.val != 0 || n == 0 || n >= outputBuf.len {
+        eprintln("{} failed (status {}, error {}, bytes {})", cmd[0], rc.val, rc.err, n)
+        if n > 0 && n < outputBuf.len {
+            eprintln("{}", outputBuf[..n].as_str())
+        }
+        return b""
+    }
+    return outputBuf[..n]
+}
+
+func launch(cmd: []str, input: []u8) -> []u8 uses /proc:exec, /io/stderr:wo {
+    var argv: [20]str
+    var n = cmd.len
+    for i in 0..n {
+        argv[i] = cmd[i]
+    }
+    if peer != "" {
+        argv[n] = "--peer"
+        argv[n + 1] = peer
+        n += 2
+    }
+    if reasoning != "" {
+        argv[n] = "--reasoning"
+        argv[n + 1] = reasoning
+        n += 2
+    }
+    return run(argv[..n], input)
+}
+
+func fixture(name: str, data: []u8) -> bool uses /fs:rw {
+    var buf: [1088]u8
+    let path = format(buf, "{}/{}", project, name) ?? ""
+    return (fs.write_file(path, data) ?? 0usize) == data.len
+}
+
+func matches(s: str, expected: str) -> bool {
+    if s.ends_with("\n") {
+        return s[..s.len - 1] == expected
+    }
+    return s == expected
+}
+
+func script(job: []u8, expected: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let cmd = [bin, "run", "--json", "--local", model, "--trace"]
+    let result = launch(cmd[..], job)
+    var sid: [128]u8
+    var answer: [65536]u8
+    let space = readString(result, "workspace", sid)
+    if space == "" {
+        return false
+    }
+    let correct = matches(readString(result, "output", answer), expected)
+    if !correct {
+        eprintln("Wanted {}. Result was {}", expected, result.as_str())
+    }
+    let exportArgs = [bin, "session", "export", space]
+    var history = run(exportArgs[..], b"")
+    var solved = false
+    while history.len > 0 {
+        let (line, tail) = text.Cut(history, 10) ?? (history, b"")
+        history = tail
+        if get(line, "kuda").len > 2 {
+            println("{}", line.as_str())
+            if get(line, "exit_code").as_str() == "0" && matches(readString(line, "output", answer), expected) {
+                solved = true
+            }
+        }
+    }
+    if !solved {
+        eprintln("No successful Kuda step printed the expected output.")
+    }
+    let traceArgs = [bin, "session", "trace", space]
+    var trace = run(traceArgs[..], b"")
+    var used = false
+    while trace.len > 0 {
+        let (line, tail) = text.Cut(trace, 10) ?? (trace, b"")
+        if get(line, "action").as_str() == "\"kuda\"" {
+            used = true
+        }
+        println("{}", line.as_str())
+        trace = tail
+    }
+    let diffArgs = ["cells", "ws", "diff", space]
+    let diff = run(diffArgs[..], b"")
+    return correct && solved && used && str.contains(diff.as_str(), "added=0 modified=0 deleted=0")
+}
+
+func search() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !fixture("events.log", b"OK a\nERROR orange-53\nOK b\nERROR kiwi-27") {
+        return false
+    }
+    let job = b"{\"name\":\"larch\",\"prompt\":\"Search events.log for lines containing ERROR and give only the complete matching lines, in order.\"}\n"
+    return script(job, "ERROR orange-53\nERROR kiwi-27")
+}
+
+// Exercise both record and field splitting. Include exactly 50 tokens/s,
+// subsecond decodes and an unterminated final row.
+func table() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var input: [4096]u8
+    var line: [64]u8
+    var b = text.NewStringBuilder(input)
+    if !b.Append("lookup\ttokens\tdecode_ms") {
+        return false
+    }
+    var wins: usize
+    for j in 0..80 {
+        let enabled = j % 3 == 1
+        let tokens = 20 + (j * 37) % 113
+        let ms = tokens * 20 + (j % 7) * 51 - 153
+        if !enabled && tokens * 1000 > ms * 50 {
+            wins += 1
+        }
+        let row = format(line, "\n{}\t{}\t{}", enabled, tokens, ms) ?? ""
+        if row == "" || !b.Append(row) {
+            return false
+        }
+    }
+    if !fixture("rates.tsv", b.String().bytes()) {
+        return false
+    }
+    let job = b"{\"name\":\"pine\",\"prompt\":\"Write and run a short script to read rates.tsv. It has a header and tab-separated fields. Count only rows where lookup is false and tokens per second is strictly greater than 50. Print only the integer count and return only that integer.\"}\n"
+    var answer: [32]u8
+    let expected = format(answer, "{}", wins) ?? ""
+    return expected != "" && script(job, expected)
+}
+
+// An overlay work/work directory can be mode 000. Let Cells remove each
+// of its own workspaces before removing the private test root.
+func cleanup() -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
+    if root == "" {
+        return true
+    }
+    if state != "" && fs.exists(state["CELLS_STATE_DIR=".len..]) {
+        let list = [home, state, "cells", "ws", "list"]
+        var entries: [32768]u8
+        var n: usize
+        let rc = proc.run("/usr/bin/env", list[..], b"", entries, &mut n, 0)
+        if rc.err != 0 || rc.val != 0 || n >= entries.len {
+            return false
+        }
+        var lines: []u8 = entries[..n]
+        while lines.len > 0 {
+            let (line, tail) = text.Cut(lines, 10) ?? (lines, b"")
+            lines = tail
+            let (id, rest) = text.Cut(line, 32) ?? (line, b"")
+            if !rest.as_str().starts_with("base=") {
+                continue
+            }
+            if !id.as_str().starts_with("inu") || str.contains(id.as_str(), "/") {
+                return false
+            }
+            let remove = ["cells", "ws", "rm", id.as_str()]
+            if run(remove[..], b"").len == 0 {
+                return false
+            }
+        }
+    }
+    return stdfs.RemoveAll(root).err == 0
+}
+
+func main() -> i32 uses /env:ro, /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /clock:ro, /net:rw {
+    let argc = os.argc()
+    if argc == 1 && (os.env("INU_LIVE_CALLBACK") ?? "") == "1" {
+        return respond()
+    }
+    if argc < 2 || argc % 2 != 0 || (os.argv(1) != "edit" && os.argv(1) != "script" && os.argv(1) != "table" && os.argv(1) != "swarm" && os.argv(1) != "quiet") {
+        eprintln("dist/inu-live script|table|edit|swarm|quiet [--peer IP:PORT] [--reasoning LEVEL]")
+        return 2
+    }
+    if os.argv(1) == "quiet" && argc != 2 {
+        return 2
+    }
+    var i = 2i32
+    while i < argc {
+        let flag = os.argv(i)
+        let value = os.argv(i + 1)
+        if value == "" {
+            return 2
+        }
+        if flag == "--peer" && peer == "" {
+            peer = value
+        } else if flag == "--reasoning" && reasoning == "" {
+            reasoning = value
+        } else {
+            return 2
+        }
+        i += 2
+    }
+    if !setup() {
+        eprintln("Build dist/inu and dist/inu-live first and use a writable TMPDIR.")
+        if !cleanup() {
+            eprintln("Could not clean up {}", root)
+        }
+        return 2
+    }
+    var ok = false
+    if os.argv(1) == "script" {
+        ok = search()
+    } else if os.argv(1) == "table" {
+        ok = table()
+    } else if os.argv(1) == "edit" {
+        ok = edit()
+    } else if os.argv(1) == "quiet" {
+        ok = quiet()
+    } else {
+        ok = swarm()
+    }
+    if !cleanup() {
+        eprintln("Could not clean up {}", root)
+        return 3
+    }
+    if !ok {
+        eprintln("Inu {} check failed", os.argv(1))
+        return 1
+    }
+    println("Inu {} passed", os.argv(1))
+    return 0
+}
