@@ -22,6 +22,7 @@ struct Config {
     maxArg: str,
     timeout: str,
     workerTimeout: str,
+    concurrency: str,
     session: str,
     followup: str,
     ack: bool,
@@ -56,7 +57,7 @@ func usage() uses /io/stdout:wo {
         inu resume ID [-p FOLLOWUP] [--local MODEL | --model PATH | --stdio]
         inu session list | session status ID | session export ID | session trace ID
         inu doctor | info
-        inu swarm [--local MODEL | --harness PATH | --model PATH] [--emit]
+        inu swarm [--local MODEL | --harness PATH | --model PATH] [--concurrency N] [--emit]
 
         Omit -p to read a prompt from stdin. Assign writes one JSON line.
         Run reads one assignment. Swarm reads a batch of assignments.
@@ -77,6 +78,7 @@ func usage() uses /io/stdout:wo {
         --max-tool-calls N pauses before another tool. Zero means no cap.
         --timeout-ms N sets the Cells timeout per invocation (default 3600000).
         --worker-timeout-ms N sets the swarm worker deadline (default 0, off).
+        --concurrency N runs up to N independent swarm workers at once (1 to 32, default 4).
         --verify COMMAND requires a successful check inside the cell before finishing.
         --ack-pending resumes after inspecting a tool with an unknown outcome.
         """)
@@ -279,6 +281,11 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
             }
             cfg.maxTools = k
             cfg.maxArg = v
+        } else if flag == "--concurrency" && cfg.mode == "swarm" && cfg.concurrency.len == 0 {
+            if !validConcurrency(v) {
+                return failUsage("expected --concurrency from 1 to 32")
+            }
+            cfg.concurrency = v
         } else if flag == "--worker-timeout-ms" && cfg.mode == "swarm" {
             let k = json.ReadU64(v.bytes()) ?? 0u64
             if !digitsOnly(v) || k > 2147483647 || (k == 0 && v != "0") {

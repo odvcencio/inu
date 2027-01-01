@@ -12,6 +12,24 @@ var ticketBuf: [90000]u8
 
 var reportBuf: [16777216]u8
 
+// This decimal goes directly into a Eusocia recipe. Bound it by the
+// maximum number of assignments that one swarm can accept.
+func validConcurrency(s: str) -> bool {
+    if s.len == 0 || s.len > 2 || s[0] == 48 || !digitsOnly(s) {
+        return false
+    }
+    let count = json.ReadU64(s.bytes()) ?? 0u64
+    return count > 0 && count <= 32
+}
+
+func swarmHeader(b: &mut text.StringBuilder, concurrency: str) -> bool {
+    var limit = concurrency
+    if limit.len == 0 {
+        limit = "4"
+    }
+    return b.Append("swarm \"inu\" {\n  concurrency = ") && b.Append(limit) && b.Append("\n")
+}
+
 func step(b: &mut text.StringBuilder, cfg: &Config, exe: str, t: &Task) -> bool {
     let data = encodeTask(t, record[..])
     let n = base64.Encode(data, ticketBuf[..]) ?? 0usize
@@ -62,7 +80,9 @@ func swarm(cfg: &Config, data: []u8) -> i32 uses /fs:rw, /proc:exec, /io/stdout:
         return failUsage("cannot resolve inu executable")
     }
     var b = text.NewStringBuilder(recipe[..])
-    let _ = b.Append("swarm \"inu\" {\n  concurrency = 4\n")
+    if !swarmHeader(&mut b, cfg.concurrency) {
+        return failUsage("recipe too large")
+    }
     var names: [32]str
     var count = 0usize
     var start = 0usize

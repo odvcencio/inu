@@ -1,0 +1,24 @@
+pkg main
+
+import std.text
+
+test "swarm keeps four workers by default and can use the full server group" {
+    var storage: [128]u8
+    var b = text.NewStringBuilder(storage[..])
+    assert(swarmHeader(&mut b, ""))
+    assert(b.String() == "swarm \"inu\" {\n  concurrency = 4\n")
+    b = text.NewStringBuilder(storage[..])
+    assert(swarmHeader(&mut b, "8"))
+    assert(b.String() == "swarm \"inu\" {\n  concurrency = 8\n")
+}
+
+test "worker limits are decimal counts within one assignment batch" {
+    let valid: [5]str = ["1", "4", "8", "10", "32"]
+    for s in valid {
+        assert(validConcurrency(s))
+    }
+    let invalid: [9]str = ["", "0", "08", "33", "-1", "2 ", "7\n", "1.0", "18446744073709551617"]
+    for s in invalid {
+        assert(!validConcurrency(s))
+    }
+}

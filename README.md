@@ -171,7 +171,9 @@ eusocia check jobs.eus
 eusocia run --no-cache --format json jobs.eus
 ```
 
-Each assignment has a unique `name`, a `prompt` and optionally one earlier name in `after`. Names start with a lowercase ASCII letter and contain up to 32 lowercase letters, digits or underscores. Inu validates the entire batch before dispatch. Eusocia schedules up to four workers at a time and returns its JSON run report. Each worker reports its own workspace. A dependency gates execution on success. It does not transfer edits or output between workspaces.
+Eusocia runs up to four independent workers at once by default. Set `--concurrency` to a number from 1 to 32 to match the capacity of your model server. For a server that batches eight prompts, run `inu swarm --local my-model --concurrency 8 < jobs.jsonl`. The same limit appears in the recipe from `--emit`.
+
+Each assignment has a unique `name`, a `prompt` and optionally one earlier name in `after`. Names start with a lowercase ASCII letter and contain up to 32 lowercase letters, digits or underscores. Inu validates the entire batch before dispatch. Eusocia returns its JSON run report. Each worker reports its own workspace. A dependency gates execution on success. It does not transfer edits or output between workspaces.
 
 Emitted recipes use absolute paths and contain reversible Base64 task data. Treat them, process arguments and Eusocia history as project data. Keep credentials out of prompts. Re-emit the recipe if an executable moves.
 
