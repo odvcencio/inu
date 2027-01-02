@@ -243,10 +243,23 @@ These checks were built with Kuda 0.30.0 on Linux. Build `dist/inu` as shown abo
 kuda check cmd/inu
 kuda lint cmd/inu
 kuda test --require-tests cmd/inu
+kuda check tests/v06_live
+kuda lint tests/v06_live
+kuda check tests/cursor_driver
+kuda lint tests/cursor_driver
+kuda test --require-tests tests/cursor_driver
 kuda check tests/glimmer
 kuda lint tests/glimmer
 kuda build -o dist/inu-live tests/glimmer
 dist/inu-live quiet
+```
+
+To drive `inu` live with Cursor CLI (default model `muse-ember-1.1-high`, running Cursor CLI read-only via `--print --mode ask --output-format json` in an isolated empty workspace while all tool execution stays inside Inu's offline Cells sandbox):
+
+```sh
+kuda build -o dist/inu-cursor tests/cursor_driver
+./dist/inu-cursor test --model muse-ember-1.1-high --verbose
+./dist/inu-cursor drive --model muse-ember-1.1-high --tier=2 --warm --kuda -p 'Inspect the repository and run tests.'
 ```
 
 With Glimmer running on loopback, try two more tasks.

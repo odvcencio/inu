@@ -1,0 +1,10 @@
+[package]
+name = "inu-cursor"
+version = "0.6.0"
+edition = "2026"
+
+[capabilities]
+allow = ["/io/stdin:ro", "/io/stdout:wo", "/io/stderr:wo", "/proc:exec", "/fs:rw", "/env:ro", "/clock:ro"]
+
+[targets]
+enabled = ["bin"]

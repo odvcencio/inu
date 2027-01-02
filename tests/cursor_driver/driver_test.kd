@@ -1,0 +1,55 @@
+pkg main
+
+test "validCursorModel accepts Ember 1.1 High and parameterized slugs and rejects shell injection" {
+    assert(validCursorModel("muse-ember-1.1-high"))
+    assert(validCursorModel("muse-ember-1.1-xhigh"))
+    assert(validCursorModel("claude-opus-4-8[context=1m,effort=high,fast=false]"))
+    assert(!validCursorModel(""))
+    assert(!validCursorModel("muse-ember-1.1-high; rm -rf /"))
+    assert(!validCursorModel("model\"quote"))
+    assert(!validCursorModel("model\nnewline"))
+}
+
+test "stripCodeFence unwraps json fenced blocks cleanly" {
+    let raw = "```json\n{\"argv\":[\"/bin/ls\",\"-a\"]}\n```"
+    assert(stripCodeFence(raw.bytes()).as_str() == "{\"argv\":[\"/bin/ls\",\"-a\"]}")
+    let plain = "  {\"final\":\"ok\"}  \n"
+    assert(stripCodeFence(plain.bytes()).as_str() == "{\"final\":\"ok\"}")
+}
+
+test "extractInuAction parses Cursor JSON, extracts stats, and enforces strict single Inu action" {
+    var wire: [4096]u8
+    var stats = TurnStats.{  }
+
+    // Valid argv action inside fenced markdown in Cursor JSON envelope.
+    let c1 = b"{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"duration_ms\":1234,\"result\":\"```json\\n{\\\"argv\\\":[\\\"/bin/cat\\\",\\\"input\\\"]}\\n```\",\"usage\":{\"inputTokens\":100,\"outputTokens\":25,\"cacheReadTokens\":80,\"reasoningTokens\":12}}\n"
+    let a1 = extractInuAction(c1, wire[..], &mut stats)
+    assert(a1.as_str() == "{\"argv\":[\"/bin/cat\",\"input\"]}\n")
+    assert(stats.durationMs == 1234 && stats.inputTokens == 100 && stats.outputTokens == 25 && stats.cacheReadTokens == 80 && stats.reasoningTokens == 12)
+
+    // Valid kuda action.
+    let c2 = b"{\"type\":\"result\",\"is_error\":false,\"duration_ms\":500,\"result\":\"{\\\"kuda\\\":\\\"println(42)\\\"}\"}"
+    let a2 = extractInuAction(c2, wire[..], &mut stats)
+    assert(a2.as_str() == "{\"kuda\":\"println(42)\"}\n")
+
+    // Valid final action.
+    let c3 = b"{\"type\":\"result\",\"is_error\":false,\"duration_ms\":400,\"result\":\"{\\\"final\\\":\\\"done\\\"}\"}"
+    let a3 = extractInuAction(c3, wire[..], &mut stats)
+    assert(a3.as_str() == "{\"final\":\"done\"}\n")
+
+    // Rejects Cursor error envelopes, ambiguous multi-key objects, relative executables, and unknown keys.
+    assert(extractInuAction(b"{\"type\":\"result\",\"is_error\":true,\"result\":\"{\\\"final\\\":\\\"no\\\"}\"}", wire[..], &mut stats).len == 0)
+    assert(extractInuAction(b"{\"type\":\"result\",\"is_error\":false,\"result\":\"{\\\"argv\\\":[\\\"/bin/ls\\\"],\\\"final\\\":\\\"both\\\"}\"}", wire[..], &mut stats).len == 0)
+    assert(extractInuAction(b"{\"type\":\"result\",\"is_error\":false,\"result\":\"{\\\"argv\\\":[\\\"relative/cmd\\\"]}\"}", wire[..], &mut stats).len == 0)
+    assert(extractInuAction(b"{\"type\":\"result\",\"is_error\":false,\"result\":\"{\\\"shell\\\":\\\"whoami\\\"}\"}", wire[..], &mut stats).len == 0)
+}
+
+test "buildDecisionPrompt embeds Inu context and optional Kuda/Tier-2 guidance" {
+    var dst: [8192]u8
+    let p = buildDecisionPrompt(b"{\"name\":\"ember\",\"steps\":[]}", true, true, true, dst[..])
+    assert(p.len > 0)
+    assert(str.contains(p.as_str(), "\"kuda\""))
+    assert(str.contains(p.as_str(), "Tier-2 KVM"))
+    assert(str.contains(p.as_str(), "IMPORTANT:"))
+    assert(str.contains(p.as_str(), "{\"name\":\"ember\",\"steps\":[]}"))
+}
