@@ -204,6 +204,31 @@ INU_PORT=8421 dist/inu-live swarm --reasoning medium
 
 Every tool and adapter uses `cells ws run --tier=<1|2> --min-tier=<1|2> --network=none` (default `--tier=1`; never silently downgrading). Inu has no host fallback. The supervisor, external controller and Eusocia scheduler run outside Cells. Use trusted installations on your path and keep Cells state outside the project. Workers see project files, including any secrets stored there. Tier 1 shares the host kernel; `--tier=2 --warm` runs inside isolated KVM microVMs via `cells-vm-zygote`.
 
+## Grounded Commits & Pull Requests (v0.7)
+
+`inu commit` and `inu pr` generate grounded Conventional Commits messages and GitHub Pull Requests using the same unified model backends (`--cursor [MODEL]` defaulting to `INU_CURSOR_MODEL` / `INU_MODEL` / `muse-ember-1.1-high`, `--local MODEL` including `--peer` and `k8d` `--egress-sock`/`--egress-model-sock` + `--egress-url`, or `--harness PATH`). Cursor CLI always executes strictly read-only (`--print --mode ask --output-format json --workspace <fresh-empty-0700-dir> --trust`) with the prompt on stdin. Both commands default to `--no-push` and never interpolate shell commands.
+
+- **`inu commit`**:
+  - `-C DIR`, `--paths PATH` (repeatable; preserves partial staging and leaves unrelated staged files untouched via an exclusive sibling `GIT_INDEX_FILE` snapshot), `--exclusive` (fail closed if any staged file falls outside `--paths`), positional files after `--` (`--literal-pathspecs`).
+  - `--dry-run`, `--yes`, `--push`/`--no-push` (default `--no-push`), `--allow-mixed`, `--breaking=auto|keep|never` (default `auto` drops `BREAKING CHANGE:` when only tests/fixtures/docs changed), `--context-trailer`/`--no-context-trailer` (default `true`: `Inu-Change-Digest` + `Inu-Change-Stats`), `--from-session WS`, `--strict`, `--json`.
+  - `--split` previews deterministic directory groups as JSON; `--split-plan FILE` validates exact digest, exact staged-set coverage, and dependency DAG (`depends_on`); `--split-apply --yes` commits each group atomically in topological order and pushes once at the end when `--push` is set.
+  - `--squash REF` requires a clean working tree and refuses protected branches (`main`/`master`) without `--force`; `--dry-run` restores `HEAD` intact; `--push` requires `--force-with-lease`.
+- **`inu pr`**:
+  - `-C DIR`, `--base BRANCH` (auto-detects `origin/HEAD` -> `main` -> `master` -> `develop`), `--head BRANCH` (`merge-base..head`, works cleanly even when another branch is checked out or the working tree is dirty), `--diff-budget BYTES` (default `300000`, prioritized source -> tests -> docs -> generated).
+  - `--context-file PATH` (repeatable, oldest first): strips HTML comments once (rejecting unclosed or re-joined `<!--`), frames notes as untrusted data, and copies sections headed `Testing`/`Test plan`/`Tests`, `Counters`, `Evidence`, `Not verified`, and `Known gaps` verbatim into the PR body.
+  - `--from-session WS` pulls verified `--verify` command results and workspace diff from the Cells session journal.
+  - `--template`/`--no-template`/`--template=false` (default `true`) discovers repository PR templates and validates required headings and checkboxes; `--breaking=auto|keep|never` strips `Breaking Changes` on test/fixture/doc-only PRs.
+  - `--strict` fails closed on ungrounded numbers, file paths, commands, decisions, or secrets before writing `--output` or calling `gh`.
+  - `--dry-run`, `--output FILE` (`Title: ...\n\n<body>`), `--body-file FILE` (posts directly with zero model calls), `--title`, `--draft`, `--push`/`--no-push` (default `--no-push`), `--no-update`, `--yes`, `--json`. Passes PR bodies to `gh pr create`/`gh pr edit` via a private `0600` `O_EXCL` temp `--body-file`.
+
+```sh
+inu commit --cursor muse-ember-1.1-high --dry-run --strict
+inu commit --paths cmd/inu/commit.kd --exclusive --yes --strict
+inu commit --split > plan.json && inu commit --split-plan plan.json --split-apply --yes
+inu pr --cursor muse-ember-1.1-high --base main --context-file notes.md --dry-run --output pr.md --strict
+inu pr --body-file pr.md --draft --yes
+```
+
 ## Tier-2 Warm KVM, Zero-Secret Egress & Time-Travel Replay (v0.6)
 
 - **Tier-2 Warm KVM**: Pass `--tier=2 --warm [--vm-pool-sock PATH] [--kuda]` to `run`, `plan`, `review`, `chat`, `execute`, `resume`, `swarm` (forwarded into `--emit` recipes), or `replay`. `--network=none` remains strictly enforced on every cell invocation.
@@ -245,6 +270,8 @@ kuda lint cmd/inu
 kuda test --require-tests cmd/inu
 kuda check tests/v06_live
 kuda lint tests/v06_live
+kuda check tests/commit_pr_live
+kuda lint tests/commit_pr_live
 kuda check tests/cursor_driver
 kuda lint tests/cursor_driver
 kuda test --require-tests tests/cursor_driver
@@ -277,4 +304,4 @@ The older `python3 tests/integration.py` suite uses real Cells and Eusocia proce
 
 For a separate Python exercise over the stdio protocol, use `python3 tests/live.py --model MODEL` with a compatible chat server. The test defaults to loopback and accepts an explicit tailnet IPv4 address and port. It sends a synthetic two-file exercise and the resulting tool observations to the selected server. The test controller sets its own finite limits, then checks the changed function on a held-out input. It requires Python 3 in Cells.
 
-Inu implements the CLI workflow. Buckley's rich TUI, browser control, editor protocols, provider routing, full tool catalog, Git commands and plugin system are still separate.
+Inu implements the CLI coding, swarm, replay, commit and PR workflows. Buckley's rich TUI, browser control, editor protocols, provider routing, full tool catalog and plugin system are still separate.

@@ -71,6 +71,8 @@ func usage() uses /io/stdout:wo {
         inu session list | session status ID | session export ID | session trace ID
         inu tape export ID [-o FILE]
         inu replay TARGET [--from-step N] [--override-prompt TEXT] [--dir PATH] [--tier=1|2] [--warm] [--json]
+        inu commit [-C DIR] [--paths PATH] [--exclusive] [--split | --squash REF] [--strict] [--dry-run] [--yes]
+        inu pr [-C DIR] [--base B] [--head H] [--context-file FILE] [--template] [--strict] [--dry-run] [--yes]
         inu doctor | info
         inu swarm [--local MODEL | --harness PATH | --model PATH] [--tier=1|2] [--warm] [--concurrency N] [--emit]
 
@@ -215,16 +217,22 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
             return 0
         }
         if arg == "--version" {
-            println("inu 0.6.0")
+            println("inu 0.7.0")
             return 0
         }
         if arg == "doctor" {
             return doctor()
         }
         if arg == "info" {
-            println("inu 0.6.0   Cells tier 1|2   network none   tool budget off   session deadline off")
+            println("inu 0.7.0   Cells tier 1|2   network none   tool budget off   session deadline off")
             println("session root {}", stateDir())
             return 0
+        }
+        if arg == "commit" {
+            return commitCommand(argc)
+        }
+        if arg == "pr" {
+            return prCommand(argc)
         }
         if arg == "chat" || arg == "--plain" {
             cfg.mode = "chat"

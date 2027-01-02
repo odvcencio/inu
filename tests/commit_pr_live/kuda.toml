@@ -1,0 +1,10 @@
+[package]
+name = "inu-commit-pr-live"
+version = "0.7.0"
+edition = "2026"
+
+[capabilities]
+allow = ["/io/stdin:ro", "/io/stdout:wo", "/io/stderr:wo", "/proc:exec", "/fs:rw", "/env:ro", "/clock:ro"]
+
+[targets]
+enabled = ["bin"]
