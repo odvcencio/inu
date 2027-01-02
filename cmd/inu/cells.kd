@@ -1,6 +1,7 @@
 pkg main
 
 import (
+    std.hex
     std.json
     std.text
 )
@@ -16,6 +17,7 @@ struct Cell {
     name: str,
     dir: str,
     adapter: str,
+    kudaBin: str,
     driverPath: str,
     request: str,
     agent: str,
@@ -106,11 +108,58 @@ func vmStageDir(space: str, mut buf: []mut u8) -> str uses /env:ro {
     return w.String()
 }
 
-func dirSuffix(dir: str) -> str {
-    if dir.len >= 15 {
-        return dir.bytes()[dir.len - 15..dir.len].as_str()
+// Generate a fresh unpredictable 128-bit hex nonce per turn so guest-writable
+// vmstage staging paths can never be predicted or pre-planted as symlinks.
+func freshNonceHex(mut hexOut: []mut u8) -> str uses /rand:ro {
+    if hexOut.len < 32 {
+        return ""
     }
-    return "inustage"
+    var raw: [16]u8
+    if os.random(raw[..]).err != 0 {
+        return ""
+    }
+    let hn = hex.Encode(raw[..], hexOut)
+    if hn.err != 0 || hn.val != 32 {
+        return ""
+    }
+    return hexOut[0..32].as_str()
+}
+
+// Create and write a new file exclusively via O_CREAT|O_EXCL so symlinks or
+// pre-existing files inside guest-writable vmstage/ can never be followed or
+// overwritten, and permissions are set atomically without path-based chmod.
+func writeExclusive(path: str, data: []u8, mode: usize) -> bool uses /fs:rw {
+    let fd = fs.open_excl(path, mode) ?? -1i32
+    if fd < 0 {
+        return false
+    }
+    defer fs.close(fd)
+    var pos = 0usize
+    while pos < data.len {
+        let n = fs.write_fd(fd, data[pos..data.len]) ?? 0usize
+        if n == 0 {
+            fs.unlink(path)
+            return false
+        }
+        pos += n
+    }
+    return true
+}
+
+func stageDriverExclusive(srcPath: str, dstPath: str) -> bool uses /fs:rw {
+    let mode = fs.mode(srcPath) ?? 0usize
+    if (mode & 0o111) == 0 {
+        return false
+    }
+    let data = fs.mmap_ro(srcPath)
+    if data.err != 0 {
+        return false
+    }
+    defer fs.munmap(data.val)
+    if data.val.len == 0 || data.val.len > 268435456 {
+        return false
+    }
+    return writeExclusive(dstPath, data.val, 0o500)
 }
 
 func readLE16(b: []u8, off: usize) -> u16 {
@@ -298,25 +347,34 @@ func executeBoundEx(c: &Cell, command: []str, staged: bool, extraKuda: bool) -> 
     return invoke(a[0..n])
 }
 
-func driveTier2(c: &Cell, payload: []u8) -> i32 uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo {
+func driveTier2(c: &Cell, payload: []u8) -> i32 uses /env:ro, /fs:rw, /proc:exec, /rand:ro, /io/stderr:wo {
     var stageBuf: [768]u8
     let stage = vmStageDir(c.name, stageBuf[..])
     if stage.len == 0 || !fs.exists(stage) {
         eprintln("inu: Tier-2 workspace stage not available")
         return 125
     }
-    let sfx = dirSuffix(c.dir)
+    var stageLinkChk: [64]u8
+    if fs.readlink(stage, stageLinkChk[..]).err == 0 {
+        eprintln("inu: refusing symlink Tier-2 workspace stage")
+        return 125
+    }
+    var reqNonceBuf: [32]u8
+    let reqNonce = freshNonceHex(reqNonceBuf[..])
+    if reqNonce.len != 32 {
+        eprintln("inu: cannot generate random Tier-2 staging nonce")
+        return 125
+    }
     var reqRelBuf: [64]u8
     var reqFullBuf: [832]u8
-    let reqRel = concat(".inu_req_", sfx, reqRelBuf[..])
+    let reqRel = concat(".inu_req_", reqNonce, reqRelBuf[..])
     var rw = text.NewStringBuilder(reqFullBuf[..])
     if !rw.Append(stage) || !rw.Append("/") || !rw.Append(reqRel) {
         return 125
     }
     let reqFull = rw.String()
-    let sz = fs.write_file(reqFull, payload)
-    if sz.err != 0 || sz.val != payload.len {
-        eprintln("inu: cannot write Tier-2 adapter input")
+    if !writeExclusive(reqFull, payload, 0o400) {
+        eprintln("inu: cannot write Tier-2 adapter input exclusively")
         return 125
     }
     defer fs.unlink(reqFull)
@@ -324,6 +382,7 @@ func driveTier2(c: &Cell, payload: []u8) -> i32 uses /env:ro, /fs:rw, /proc:exec
     var relReqArgBuf: [80]u8
     let relReqArg = concat("./", reqRel, relReqArgBuf[..])
     var guestBinBuf: [128]u8
+    var adpNonceBuf: [32]u8
     var adpRelBuf: [64]u8
     var adpFullBuf: [832]u8
     var relAdpArgBuf: [80]u8
@@ -336,14 +395,19 @@ func driveTier2(c: &Cell, payload: []u8) -> i32 uses /env:ro, /fs:rw, /proc:exec
             return 125
         }
     } else {
-        let adpRel = concat(".inu_adp_", sfx, adpRelBuf[..])
+        let adpNonce = freshNonceHex(adpNonceBuf[..])
+        if adpNonce.len != 32 {
+            eprintln("inu: cannot generate random Tier-2 adapter nonce")
+            return 125
+        }
+        let adpRel = concat(".inu_adp_", adpNonce, adpRelBuf[..])
         var aw = text.NewStringBuilder(adpFullBuf[..])
         if !aw.Append(stage) || !aw.Append("/") || !aw.Append(adpRel) {
             return 125
         }
         stagedAdp = aw.String()
-        if !stageDriver(c.adapter, stagedAdp) {
-            eprintln("inu: cannot stage Tier-2 adapter")
+        if !stageDriverExclusive(c.adapter, stagedAdp) {
+            eprintln("inu: cannot stage Tier-2 adapter exclusively")
             return 125
         }
         targetBin = concat("./", adpRel, relAdpArgBuf[..])
@@ -363,7 +427,7 @@ func driveTier2(c: &Cell, payload: []u8) -> i32 uses /env:ro, /fs:rw, /proc:exec
     return rc
 }
 
-func drive(c: &Cell, payload: []u8) -> i32 uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo {
+func drive(c: &Cell, payload: []u8) -> i32 uses /env:ro, /fs:rw, /proc:exec, /rand:ro, /io/stderr:wo {
     if c.tier == "2" {
         return driveTier2(c, payload)
     }
@@ -388,6 +452,7 @@ func makeCell(
     dir: str,
     agentName: str,
     mut exeBuf: []mut u8,
+    mut kudaBuf: []mut u8,
     mut reqBuf: []mut u8,
     mut envBuf: []mut u8,
 ) -> Cell {
@@ -397,6 +462,7 @@ func makeCell(
         timeout: cfg.timeout,
         dir: dir,
         adapter: concat(dir, "/adapter", exeBuf),
+        kudaBin: concat(dir, "/kuda", kudaBuf),
         driverPath: cfg.driver,
         request: concat(dir, "/request", reqBuf),
         agent: concat("INU_AGENT=", agentName, envBuf),
@@ -442,7 +508,7 @@ func result(t: &Task, space: str, rc: i32, data: []u8, report: bool) -> i32 uses
     return rc
 }
 
-func runTask(cfg: &Config, t: &Task) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+func runTask(cfg: &Config, t: &Task) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, /proc:exec, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var dirBuf: [512]u8
     let dir = privateDir(dirBuf[..])
     if dir.len == 0 {
@@ -455,6 +521,7 @@ func runTask(cfg: &Config, t: &Task) -> i32 uses /net:rw, /env:ro, /io/stdin:ro,
         return failUsage("use a short absolute TMPDIR")
     }
     var exeBuf: [512]u8
+    var kudaBuf: [512]u8
     var reqBuf: [512]u8
     var envBuf: [64]u8
     var nameBuf: [64]u8
@@ -465,10 +532,11 @@ func runTask(cfg: &Config, t: &Task) -> i32 uses /net:rw, /env:ro, /io/stdin:ro,
         concat(suffix, t.name, nameBuf[..])
     }
     activeSession = concat("", space, activeBuf[..])
-    let c = makeCell(cfg, space, dir, t.name, exeBuf[..], reqBuf[..], envBuf[..])
+    let c = makeCell(cfg, space, dir, t.name, exeBuf[..], kudaBuf[..], reqBuf[..], envBuf[..])
     defer {
         fs.unlink(c.request)
         fs.unlink(c.adapter)
+        fs.unlink(c.kudaBin)
     }
     let external = cfg.backend == "--stdio" || cfg.backend == "--local"
     if !external && !stageDriver(cfg.driver, c.adapter) {

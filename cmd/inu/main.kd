@@ -202,7 +202,7 @@ func splitEqFlag(arg: str) -> (str, str, bool) {
     return (arg, "", false)
 }
 
-func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /proc:exec, /fs:rw, /env:ro {
+func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /proc:exec, /fs:rw, /env:ro, /rand:ro {
     let argc = os.argc()
     var i = 1usize
     var cfg = Config.{ mode: "prompt", backend: "--harness", timeout: "3600000", workerTimeout: "0", tier: "1" }

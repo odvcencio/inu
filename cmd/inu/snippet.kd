@@ -6,10 +6,11 @@ func allowKuda(cfg: &Config) -> bool {
     return (glimmer(cfg) || cfg.backend == "--stdio" || cfg.kuda) && cfg.intent != "plan" && cfg.intent != "review"
 }
 
-// Reuse the private adapter slot only on backends without an adapter.
+// Stage the standalone Kuda compiler in its own dedicated slot (c.kudaBin),
+// completely separate from c.adapter so --model/--harness never collide with kuda.
 // Never resolve a compiler from the project or a relative PATH entry.
 func stageKuda(c: &Cell) -> bool uses /env:ro, /fs:rw, /proc:exec {
-    if fs.exists(c.adapter) {
+    if fs.exists(c.kudaBin) {
         return true
     }
     var path = os.env("INU_KUDA") ?? ""
@@ -23,7 +24,7 @@ func stageKuda(c: &Cell) -> bool uses /env:ro, /fs:rw, /proc:exec {
         }
         path = text.TrimAscii(buf[0..n]).as_str()
     }
-    return safePath(path) && stageDriver(path, c.adapter)
+    return safePath(path) && stageDriver(path, c.kudaBin)
 }
 
 // Limit auto-imports to qualified library calls. A path such as
@@ -42,7 +43,7 @@ func usesText(body: []u8) -> bool {
 
 var snippetBuf: [66048]u8
 
-func runKuda(c: &Cell, source: str) -> i32 uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo {
+func runKuda(c: &Cell, source: str) -> i32 uses /env:ro, /fs:rw, /proc:exec, /rand:ro, /io/stderr:wo {
     responseLen = 0
     let body = text.TrimAscii(source.bytes()).as_str()
     var code = body
@@ -63,12 +64,20 @@ func runKuda(c: &Cell, source: str) -> i32 uses /env:ro, /fs:rw, /proc:exec, /io
         if stage.len == 0 || !fs.exists(stage) {
             return 125
         }
-        let sfx = dirSuffix(c.dir)
+        var stageLinkChk: [64]u8
+        if fs.readlink(stage, stageLinkChk[..]).err == 0 {
+            return 125
+        }
+        var nonceBuf: [32]u8
+        let nonce = freshNonceHex(nonceBuf[..])
+        if nonce.len != 32 {
+            return 125
+        }
         var relBuf: [64]u8
         var fullBuf: [832]u8
         var argBuf: [80]u8
         var rb = text.NewStringBuilder(relBuf[..])
-        if !rb.Append(".inu_script_") || !rb.Append(sfx) || !rb.Append(".kd") {
+        if !rb.Append(".inu_script_") || !rb.Append(nonce) || !rb.Append(".kd") {
             return 125
         }
         let rel = rb.String()
@@ -77,10 +86,10 @@ func runKuda(c: &Cell, source: str) -> i32 uses /env:ro, /fs:rw, /proc:exec, /io
             return 125
         }
         let full = fb.String()
-        defer fs.unlink(full)
-        if (fs.write_file(full, code.bytes()) ?? 0usize) != code.len {
+        if !writeExclusive(full, code.bytes(), 0o400) {
             return 125
         }
+        defer fs.unlink(full)
         let relArg = concat("./", rel, argBuf[..])
         let runner = "TMPDIR=/tmp /toolchain/kuda run \"$1\""
         let args = ["/bin/sh", "-c", runner, "inu", relArg]
@@ -89,7 +98,7 @@ func runKuda(c: &Cell, source: str) -> i32 uses /env:ro, /fs:rw, /proc:exec, /io
     if !stageKuda(c) {
         // Nothing has run yet. Report a normal tool failure so the operator
         // can provide the compiler without acknowledging an uncertain edit.
-        fs.unlink(c.adapter)
+        fs.unlink(c.kudaBin)
         clipped = false
         responseLen = concat("inu: set INU_KUDA to the absolute path of a standalone Kuda compiler", "", response[..]).len
         return 127
@@ -108,6 +117,6 @@ func runKuda(c: &Cell, source: str) -> i32 uses /env:ro, /fs:rw, /proc:exec, /io
         trap 'rmdir "$temp"' EXIT
         TMPDIR="$temp" "$1" run "$2"
         """
-    let args = ["/bin/sh", "-c", runner, "inu", c.adapter, file]
+    let args = ["/bin/sh", "-c", runner, "inu", c.kudaBin, file]
     return executeBound(c, args[..], true)
 }

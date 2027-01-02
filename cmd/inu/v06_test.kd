@@ -316,3 +316,58 @@ test "safeRelPath and decodeStepArgv reject path traversal and relative executab
     assert(decodeStepArgv(b"[\"/bin/echo\",\"\"]", args[..]) == 2)
     assert(args[1] == "")
 }
+
+test "writeExclusive and stageDriverExclusive refuse symlinks and pre-existing files" {
+    var dBuf: [512]u8
+    let dir = privateDir(dBuf[..])
+    assert(dir.len > 0)
+    var vBuf: [560]u8
+    var lBuf: [560]u8
+    var fBuf: [560]u8
+    let victim = concat(dir, "/victim.txt", vBuf[..])
+    let link = concat(dir, "/symlink.kd", lBuf[..])
+    let fresh = concat(dir, "/fresh.bin", fBuf[..])
+    assert((fs.write_file(victim, b"HOST_SECRET") ?? 0usize) == 11)
+    assert(fs.chmod(victim, 0o600).err == 0)
+    assert(fs.symlink(victim, link).err == 0)
+    defer {
+        fs.unlink(link)
+        fs.unlink(fresh)
+        fs.unlink(victim)
+        let _ = fs.rmdir(dir)
+    }
+
+    // Attempting to write or stage through a symlink MUST fail closed without modifying victim.
+    assert(!writeExclusive(link, b"PWNED", 0o400))
+    assert(!stageDriverExclusive("/bin/true", link))
+    var checkBuf: [64]u8
+    let fd = fs.open_ro(victim) ?? -1i32
+    assert(fd >= 0)
+    let rn = fs.pread(fd, 0u64, checkBuf[..]) ?? 0usize
+    fs.close(fd)
+    assert(checkBuf[0..rn].as_str() == "HOST_SECRET")
+    assert(((fs.mode(victim) ?? 0usize) & 0o777) == 0o600)
+
+    // Exclusive creation of a brand-new file succeeds once and refuses a second write.
+    assert(writeExclusive(fresh, b"ok", 0o500))
+    assert(!writeExclusive(fresh, b"overwrite", 0o500))
+
+    // Consecutive random nonces are 32 hex chars and distinct.
+    var n1Buf: [32]u8
+    var n2Buf: [32]u8
+    let n1 = freshNonceHex(n1Buf[..])
+    let n2 = freshNonceHex(n2Buf[..])
+    assert(n1.len == 32 && n2.len == 32 && n1 != n2)
+}
+
+test "makeCell separates kudaBin from adapter" {
+    var exeBuf: [128]u8
+    var kudaBuf: [128]u8
+    var reqBuf: [128]u8
+    var envBuf: [64]u8
+    let cfg = Config.{ tier: "1", timeout: "60000", driver: "/tmp/model" }
+    let c = makeCell(&cfg, "inu123456789012oak", "/tmp/inutestdir123", "oak", exeBuf[..], kudaBuf[..], reqBuf[..], envBuf[..])
+    assert(c.adapter == "/tmp/inutestdir123/adapter")
+    assert(c.kudaBin == "/tmp/inutestdir123/kuda")
+    assert(c.adapter != c.kudaBin)
+}

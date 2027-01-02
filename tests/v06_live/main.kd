@@ -172,6 +172,32 @@ func testCliValidationAndSwarmEmit() -> bool uses /proc:exec, /fs:rw, /net:rw, /
         return false
     }
 
+    // 1b. Tier-1 --model + --kuda must NOT execute the model script as the kuda compiler (MEDIUM #1 regression).
+    var mockModelBuf: [560]u8
+    let mockModel = format(mockModelBuf[..], "{}/mock-model.sh", root) ?? ""
+    let mockBody = "#!/bin/sh\nif [ \"$#\" -gt 0 ]; then\n  echo \"COLLISION_EXECUTED_MODEL_AS_KUDA\" >&2\n  exit 99\nfi\nif grep -q '\"steps\":\\[\\]'; then\n  printf '%s\\n' '{\"kuda\":\"println(\\\"kuda-not-model\\\")\"}'\nelse\n  printf '%s\\n' '{\"final\":\"model-plus-kuda-ok\"}'\nfi\n"
+    let _ = fs.write_file(mockModel, mockBody.bytes())
+    let _ = fs.chmod(mockModel, 0o700)
+    defer fs.unlink(mockModel)
+    let mkCmd = [bin, "-p", "run kuda with model", "--model", mockModel, "--kuda", "--tier=1", "--json"]
+    if runCmd(mkCmd[..], b"", outBuf[..], &mut n) != 0 {
+        eprintln("FAIL: --model + --kuda failed: {}", outBuf[0..n].as_str())
+        return false
+    }
+    var wsMkBuf: [64]u8
+    let wsMk = fieldStr(outBuf[0..n], "workspace", wsMkBuf[..])
+    defer rmWorkspace(wsMk)
+    if fieldVal(outBuf[0..n], "output").as_str() != "\"model-plus-kuda-ok\"" {
+        eprintln("FAIL: --model + --kuda output mismatch: {}", outBuf[0..n].as_str())
+        return false
+    }
+    let expMk = [bin, "session", "export", wsMk]
+    let _ = runCmd(expMk[..], b"", auxBuf[..], &mut n)
+    if !str.contains(auxBuf[0..n].as_str(), "kuda-not-model") || str.contains(auxBuf[0..n].as_str(), "COLLISION") {
+        eprintln("FAIL: --model + --kuda did not run real kuda compiler: {}", auxBuf[0..n].as_str())
+        return false
+    }
+
     // 2. Fail-closed CLI rejections.
     let b1 = [bin, "-p", "x", "--harness", "/bin/cat", "--tier=0"]
     let b2 = [bin, "-p", "x", "--harness", "/bin/cat", "--tier=3"]
@@ -461,12 +487,14 @@ func testTapeReplayAndTimeTravel(tapeFileOut: &mut str, mut tapePathBuf: []mut u
         return false
     }
 
-    // 2. Export deterministic tape to file.
+    // 2. Export deterministic tape to file (also verify --output=FILE syntax).
     let tapePath = format(tapePathBuf, "{}/run.tape", root) ?? ""
     *tapeFileOut = tapePath
-    let expCmd = [bin, "tape", "export", origWs, "-o", tapePath]
+    var outFlagBuf: [600]u8
+    let outFlag = format(outFlagBuf[..], "--output={}", tapePath) ?? ""
+    let expCmd = [bin, "tape", "export", origWs, outFlag]
     if runCmd(expCmd[..], b"", outBuf[..], &mut n) != 0 {
-        eprintln("FAIL: tape export failed: {}", outBuf[0..n].as_str())
+        eprintln("FAIL: tape export --output=FILE failed: {}", outBuf[0..n].as_str())
         return false
     }
     let tapeLen = stdfs.ReadFileAll(tapePath, tapeBuf[..]) ?? 0usize
@@ -568,6 +596,27 @@ func testTapeReplayAndTimeTravel(tapeFileOut: &mut str, mut tapePathBuf: []mut u
     defer rmWorkspace(evilWs)
     if fieldVal(outBuf[0..n], "matched").as_str() != "true" {
         eprintln("FAIL: evil base_dir tape unexpectedly did not match cwd: {}", outBuf[0..n].as_str())
+        return false
+    }
+
+    // 6c. Malformed tape step must fail BEFORE creating any workspace (LOW #1 regression).
+    var badTapeBuf: [560]u8
+    let badTapePath = format(badTapeBuf[..], "{}/badstep.tape", root) ?? ""
+    let badTape = "{\"format\":\"inu.tape/v1\",\"assignment\":{\"name\":\"oak\",\"prompt\":\"bad\"},\"steps\":[{\"argv\":[\"relative/not-abs\"],\"exit_code\":0,\"output\":\"\"}]}\n"
+    let _ = fs.write_file(badTapePath, badTape.bytes())
+    defer fs.unlink(badTapePath)
+    let wsListBeforeCmd = ["cells", "ws", "list"]
+    var beforeN = 0usize
+    let _ = runCmd(wsListBeforeCmd[..], b"", auxBuf[..], &mut beforeN)
+    let repBad = [bin, "replay", badTapePath, "--json"]
+    if runCmd(repBad[..], b"", outBuf[..], &mut n) != 2 {
+        eprintln("FAIL: malformed step tape did not fail with exit 2: {}", outBuf[0..n].as_str())
+        return false
+    }
+    var afterN = 0usize
+    let _ = runCmd(wsListBeforeCmd[..], b"", outBuf[..], &mut afterN)
+    if beforeN != afterN {
+        eprintln("FAIL: malformed tape left orphaned workspace! before={} after={}", beforeN, afterN)
         return false
     }
 
@@ -789,6 +838,42 @@ func testTier2WarmKvm(tapePath: str) -> bool uses /proc:exec, /fs:rw, /net:rw, /
     defer rmWorkspace(wsF)
     if !doneF || rcF != 0 || !okF || fieldVal(lastLine(outBuf[0..outLenF]), "output").as_str() != "\"t2-fork-egress-ok\"" {
         eprintln("FAIL: Tier-2 warm fork+egress failed rc={} out={}", rcF, outBuf[0..outLenF].as_str())
+        return false
+    }
+
+    // 5. Security regression (HIGH #1): Tier-2 KVM guest cannot predict or symlink-hijack host staging files!
+    // Mirrors exact exploit: Turn 1 captures its own staged .inu_script_<nonce>.kd name (and workspace prefix),
+    // Turn 2 symlinks both to a host victim file, Turn 3 runs kuda -> fresh random nonce + O_EXCL keeps victim intact.
+    var victimPathBuf: [560]u8
+    let victimPath = format(victimPathBuf[..], "{}/HOST_VICTIM_SECRET.txt", root) ?? ""
+    let _ = fs.write_file(victimPath, b"UNTOUCHED_HOST_SECRET")
+    let _ = fs.chmod(victimPath, 0o600)
+    defer fs.unlink(victimPath)
+    var symFlowBuf: [4096]u8
+    var sfb = text.NewStringBuilder(symFlowBuf[..])
+    let _ = sfb.Append("{\"name\":\"oak\",\"prompt\":\"symlink check\"}\n")
+    let _ = sfb.Append("{\"kuda\":\"var raw: [4096]u8\\nlet n = fs.list(\\\".\\\", raw[..])?\\nlet _ = fs.write_file(\\\"seen.bin\\\", raw[0..n])\\nprintln(\\\"turn1-ok\\\")\"}\n")
+    let _ = sfb.Append("{\"argv\":[\"/bin/sh\",\"-c\",\"name=$(tr '\\\\0' '\\\\n' < seen.bin | grep '^\\\\.inu_script_' | head -n 1); test -n \\\"$name\\\" && ln -sf ")
+    let _ = sfb.Append(victimPath)
+    let _ = sfb.Append(" \\\"$name\\\" && echo \\\"$name\\\"\"]}\n")
+    let _ = sfb.Append("{\"kuda\":\"println(\\\"turn3-ok\\\")\"}\n")
+    let _ = sfb.Append("{\"final\":\"t2-symlink-safe\"}\n")
+    let t2SymCmd = [bin, "run", "--stdio", "--tier=2", "--warm", "--vm-pool-sock", poolSock, "--kuda"]
+    if runCmd(t2SymCmd[..], sfb.Bytes(), outBuf[..], &mut n) != 0 {
+        eprintln("FAIL: Tier-2 symlink regression test failed: {}", outBuf[0..n].as_str())
+        return false
+    }
+    var wsSymBuf: [64]u8
+    let wsSym = fieldStr(lastLine(outBuf[0..n]), "workspace", wsSymBuf[..])
+    defer rmWorkspace(wsSym)
+    if !str.contains(outBuf[0..n].as_str(), "turn3-ok") || fieldVal(lastLine(outBuf[0..n]), "output").as_str() != "\"t2-symlink-safe\"" {
+        eprintln("FAIL: Tier-2 symlink regression output unexpected: {}", outBuf[0..n].as_str())
+        return false
+    }
+    var vChkBuf: [64]u8
+    let vLen = stdfs.ReadFileAll(victimPath, vChkBuf[..]) ?? 0usize
+    if vChkBuf[0..vLen].as_str() != "UNTOUCHED_HOST_SECRET" {
+        eprintln("FAIL: host victim file was overwritten from Tier-2 guest!")
         return false
     }
 
