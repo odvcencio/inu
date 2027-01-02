@@ -210,6 +210,11 @@ test "Codex CLI parser prefers output file, falls back to JSONL, and rejects err
     let (ok2, a2, _) = parseCodexOutput(b"", jsonl, outBuf[..], &mut stats)
     assert(ok2 && a2.as_str() == "from-jsonl")
 
+    // Leading whitespace inside content[] fallback MUST NOT truncate trailing bytes!
+    let wsContentJsonl = b"{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"content\":[{\"type\":\"output_text\",\"text\":\"\\n   {\\\"action\\\":\\\"feat\\\",\\\"breaking_reason\\\":\\\"\\\"}\"}]}}\n"
+    let (okWs, aWs, _) = parseCodexOutput(b"", wsContentJsonl, outBuf[..], &mut stats)
+    assert(okWs && aWs.as_str() == "{\"action\":\"feat\",\"breaking_reason\":\"\"}")
+
     let failedJsonl = b"{\"type\":\"turn.failed\",\"error\":{\"message\":\"sandbox denied\"}}\n"
     let (ok3, _, _) = parseCodexOutput(b"ignored-file", failedJsonl, outBuf[..], &mut stats)
     assert(!ok3)
@@ -227,9 +232,9 @@ test "Claude Code CLI parser handles single object, JSON array, JSONL, errors, a
     let (ok1, r1) = parseClaudeResultEnvelope(obj, outBuf[..], &mut stats)
     assert(ok1 && r1.as_str() == "single-ok" && stats.durationMs == 910 && stats.inputTokens == 40 && stats.outputTokens == 15)
 
-    let arr = b"[{\"type\":\"system\",\"subtype\":\"init\"},{\"type\":\"result\",\"is_error\":false,\"result\":\"array-ok\",\"usage\":{\"input_tokens\":12,\"output_tokens\":6}}]"
+    let arr = b"[{\"type\":\"system\",\"subtype\":\"init\"},{\"type\":\"result\",\"is_error\":false,\"result\":\"\\n   {\\\"action\\\":\\\"feat\\\",\\\"breaking_reason\\\":\\\"\\\"}\",\"usage\":{\"input_tokens\":12,\"output_tokens\":6}}]"
     let (ok2, r2) = parseClaudeResultEnvelope(arr, outBuf[..], &mut stats)
-    assert(ok2 && r2.as_str() == "array-ok" && stats.inputTokens == 12 && stats.outputTokens == 6)
+    assert(ok2 && r2.as_str() == "{\"action\":\"feat\",\"breaking_reason\":\"\"}" && stats.inputTokens == 12 && stats.outputTokens == 6)
 
     let jsonl = b"{\"type\":\"system\"}\n{\"type\":\"result\",\"is_error\":false,\"result\":\"jsonl-ok\"}\n"
     let (ok3, r3) = parseClaudeResultEnvelope(jsonl, outBuf[..], &mut stats)

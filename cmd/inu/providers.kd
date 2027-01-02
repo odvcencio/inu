@@ -539,11 +539,14 @@ func callOpenRouter(
            !hb.Append("\r\nX-Title: ") ||
            !hb.Append(title) ||
            !hb.Append("\r\n") {
+            for k in 0..provHdrBuf.len { provHdrBuf[k] = 0u8 }
             eprintln("inu: OpenRouter headers exceed buffer limit")
             return b""
         }
+        let hdrLen = hb.Len()
         let timeoutMs = if cfg.timeoutMs > 0 && cfg.timeoutMs <= 3600000 { cfg.timeoutMs as i32 } else { 180000i32 }
-        replyBody = providerPostUrl(endpoint, hb.Bytes(), body, timeoutMs, provRespBuf[..], &mut status)
+        replyBody = providerPostUrl(endpoint, provHdrBuf[0..hdrLen], body, timeoutMs, provRespBuf[..], &mut status)
+        for k in 0..hdrLen { provHdrBuf[k] = 0u8 }
     }
 
     let elapsedMs = (clock.mono_ns() - startNs) / 1000000u64
@@ -1172,6 +1175,7 @@ func callBedrock(
         }
         let timeoutMs = if cfg.timeoutMs > 0 && cfg.timeoutMs <= 3600000 { cfg.timeoutMs as i32 } else { 180000i32 }
         replyBody = providerPostUrl(endpoint, provHdrBuf[0..hdrLen], body, timeoutMs, provRespBuf[..], &mut status)
+        for k in 0..hdrLen { provHdrBuf[k] = 0u8 }
     }
 
     let elapsedMs = (clock.mono_ns() - startNs) / 1000000u64
@@ -1275,7 +1279,7 @@ func parseCodexOutput(
                             }
                         }
                         if text.TrimAscii(wb.Bytes()).len > 0 {
-                            lastMsgLen = text.TrimAscii(wb.Bytes()).len
+                            lastMsgLen = wb.Len()
                         }
                     }
                 }
@@ -1468,11 +1472,13 @@ func parseClaudeResultObject(obj: []u8, mut outDst: []mut u8, stats: &mut Onesho
         stats.inputTokens = json.ReadU64(value(usage, "input_tokens")) ?? 0u64
         stats.outputTokens = json.ReadU64(value(usage, "output_tokens")) ?? 0u64
     }
-    let (okR, resStr) = unescapeJsonStr(value(obj, "result"), outDst)
-    if !okR || text.TrimAscii(resStr.bytes()).len == 0 {
+    let (okR, resStr) = unescapeJsonStr(value(obj, "result"), provTextConcatBuf[..])
+    let trimmed = text.TrimAscii(resStr.bytes())
+    if !okR || trimmed.len == 0 || trimmed.len > outDst.len {
         return (false, b"")
     }
-    return (true, text.TrimAscii(outDst[0..resStr.len]))
+    let n = copyInto(outDst, trimmed)
+    return (true, outDst[0..n])
 }
 
 // Parse Claude Code `--output-format json` output in any of its 3 shapes:
