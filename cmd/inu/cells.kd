@@ -1,17 +1,33 @@
 pkg main
 
 import (
+    std.hex
     std.json
     std.text
+)
+
+const (
+    MODE_TYPE_MASK: usize = 0o170000
+    MODE_DIR: usize = 0o040000
+    MODE_REG: usize = 0o100000
+    MODE_SOCK: usize = 0o140000
 )
 
 struct Cell {
     name: str,
     dir: str,
     adapter: str,
+    kudaBin: str,
+    driverPath: str,
     request: str,
     agent: str,
     timeout: str,
+    tier: str,
+    warm: bool,
+    vmPoolSock: str,
+    kuda: bool,
+    factotumSock: str,
+    egressSock: str,
 }
 
 var activeBuf: [64]u8
@@ -39,12 +55,175 @@ func safePath(s: str) -> bool {
     return text.ValidUTF8(s.bytes())
 }
 
+// Socket paths must fit Linux sockaddr_un.sun_path (107 bytes) and never
+// contain commas (which split QEMU virtfs/chardev arguments).
+func validSocketPathSyntax(s: str) -> bool {
+    if !safePath(s) || s.len > 107 {
+        return false
+    }
+    for c in s.bytes() {
+        if c == 44 {
+            return false
+        }
+    }
+    return true
+}
+
+func validUnixSocket(s: str) -> bool uses /fs:ro {
+    if !validSocketPathSyntax(s) || !fs.exists(s) {
+        return false
+    }
+    let m = fs.mode(s) ?? 0usize
+    return (m & MODE_TYPE_MASK) == MODE_SOCK
+}
+
+func validPoolSocket(s: str) -> bool uses /fs:ro {
+    if !validSocketPathSyntax(s) {
+        return false
+    }
+    if fs.exists(s) {
+        let m = fs.mode(s) ?? 0usize
+        return (m & MODE_TYPE_MASK) == MODE_SOCK
+    }
+    return true
+}
+
 func concat(a: str, b: str, mut buf: []mut u8) -> str {
     var w = text.NewStringBuilder(buf)
     if !w.Append(a) || !w.Append(b) {
         return ""
     }
     return w.String()
+}
+
+func vmStageDir(space: str, mut buf: []mut u8) -> str uses /env:ro {
+    let state = stateDir()
+    if !validSpace(space) || state.len == 0 {
+        return ""
+    }
+    var w = text.NewStringBuilder(buf)
+    if !w.Append(state) || !w.Append("/") || !w.Append(space) || !w.Append("/vmstage") {
+        return ""
+    }
+    return w.String()
+}
+
+// Generate a fresh unpredictable 128-bit hex nonce per turn so guest-writable
+// vmstage staging paths can never be predicted or pre-planted as symlinks.
+func freshNonceHex(mut hexOut: []mut u8) -> str uses /rand:ro {
+    if hexOut.len < 32 {
+        return ""
+    }
+    var raw: [16]u8
+    if os.random(raw[..]).err != 0 {
+        return ""
+    }
+    let hn = hex.Encode(raw[..], hexOut)
+    if hn.err != 0 || hn.val != 32 {
+        return ""
+    }
+    return hexOut[0..32].as_str()
+}
+
+// Create and write a new file exclusively via O_CREAT|O_EXCL so symlinks or
+// pre-existing files inside guest-writable vmstage/ can never be followed or
+// overwritten, and permissions are set atomically without path-based chmod.
+func writeExclusive(path: str, data: []u8, mode: usize) -> bool uses /fs:rw {
+    let fd = fs.open_excl(path, mode) ?? -1i32
+    if fd < 0 {
+        return false
+    }
+    defer fs.close(fd)
+    var pos = 0usize
+    while pos < data.len {
+        let n = fs.write_fd(fd, data[pos..data.len]) ?? 0usize
+        if n == 0 {
+            fs.unlink(path)
+            return false
+        }
+        pos += n
+    }
+    return true
+}
+
+func stageDriverExclusive(srcPath: str, dstPath: str) -> bool uses /fs:rw {
+    let mode = fs.mode(srcPath) ?? 0usize
+    if (mode & 0o111) == 0 {
+        return false
+    }
+    let data = fs.mmap_ro(srcPath)
+    if data.err != 0 {
+        return false
+    }
+    defer fs.munmap(data.val)
+    if data.val.len == 0 || data.val.len > 268435456 {
+        return false
+    }
+    return writeExclusive(dstPath, data.val, 0o500)
+}
+
+func readLE16(b: []u8, off: usize) -> u16 {
+    return (b[off] as u16) | ((b[off + 1] as u16) << 8u16)
+}
+
+func readLE32(b: []u8, off: usize) -> u32 {
+    return (b[off] as u32) | ((b[off + 1] as u32) << 8u32) | ((b[off + 2] as u32) << 16u32) | ((b[off + 3] as u32) << 24u32)
+}
+
+func readLE64(b: []u8, off: usize) -> u64 {
+    let lo = readLE32(b, off) as u64
+    let hi = readLE32(b, off + 4) as u64
+    return lo | (hi << 32u64)
+}
+
+// Detect dynamically linked 64-bit little-endian ELF binaries (PT_INTERP = 3).
+// Tier-2 KVM guests ship static busybox without host glibc, so standard /bin/*
+// tools execute from the guest rootfs instead of copying a host dynamic ELF.
+func isDynamicElf(path: str) -> bool uses /fs:ro {
+    let fd = fs.open_ro(path) ?? -1i32
+    if fd < 0 {
+        return false
+    }
+    defer fs.close(fd)
+    var hdr: [4096]u8
+    let n = fs.pread(fd, 0u64, hdr[..]) ?? 0usize
+    if n < 64 {
+        return false
+    }
+    if hdr[0] != 0x7fu8 || hdr[1] != 69u8 || hdr[2] != 76u8 || hdr[3] != 70u8 {
+        return false
+    }
+    if hdr[4] != 2u8 || hdr[5] != 1u8 {
+        return false
+    }
+    let phoff = readLE64(hdr[..], 32)
+    let phentsize = readLE16(hdr[..], 54) as usize
+    let phnum = readLE16(hdr[..], 56) as usize
+    if phentsize < 4 || phnum == 0 || phoff > 3072u64 {
+        return false
+    }
+    var off = phoff as usize
+    for _ in 0..phnum {
+        if off + 4 > n {
+            break
+        }
+        if readLE32(hdr[..], off) == 3u32 {
+            return true
+        }
+        off += phentsize
+    }
+    return false
+}
+
+func guestSystemBinary(path: str, mut dst: []mut u8) -> str {
+    if str.starts_with(path, "/bin/") {
+        return path
+    }
+    if str.starts_with(path, "/usr/bin/") {
+        let rest = path.bytes()[9..path.len].as_str()
+        return concat("/bin/", rest, dst)
+    }
+    return ""
 }
 
 func privateDir(mut buf: []mut u8) -> str uses /proc:exec {
@@ -60,7 +239,7 @@ func privateDir(mut buf: []mut u8) -> str uses /proc:exec {
     return text.TrimAscii(buf[0..n]).as_str()
 }
 
-// Cells 0.8 grants directory reads. Expose just the adapter and this turn's
+// Cells grants directory reads. Expose just the adapter and this turn's
 // input, never the host directory that contains the original executable.
 func stageDriver(path: str, dst: str) -> bool uses /fs:rw {
     let mode = fs.mode(path) ?? 0usize
@@ -91,26 +270,43 @@ func invoke(args: []str) -> i32 uses /proc:exec, /io/stderr:wo {
     return r.val
 }
 
-// Every turn, including model-selected commands, enters this same workspace.
-// No command can replace the policy flags. The only shell fragment is fixed.
-func execute(c: &Cell, command: []str) -> i32 uses /proc:exec, /io/stderr:wo {
-    return executeBound(c, command, false)
-}
-
-func executeBound(c: &Cell, command: []str, staged: bool) -> i32 uses /proc:exec, /io/stderr:wo {
-    var a: [48]str
+func buildCellsRunArgs(c: &Cell, command: []str, staged: bool, extraKuda: bool, mut a: []mut str) -> usize {
+    let tier2 = c.tier == "2"
     a[0] = "cells"
     a[1] = "ws"
     a[2] = "run"
-    a[3] = "--tier=1"
-    a[4] = "--min-tier=1"
+    a[3] = if tier2 { "--tier=2" } else { "--tier=1" }
+    a[4] = if tier2 { "--min-tier=2" } else { "--min-tier=1" }
     a[5] = "--network=none"
     a[6] = "--timeout"
     a[7] = c.timeout
     a[8] = "--env"
     a[9] = c.agent
     var n = 10usize
-    if command.len == 0 || staged {
+    if c.warm {
+        a[n] = "--warm"
+        n += 1
+    }
+    if c.vmPoolSock.len > 0 {
+        a[n] = "--vm-pool-sock"
+        a[n + 1] = c.vmPoolSock
+        n += 2
+    }
+    if c.kuda || extraKuda {
+        a[n] = "--kuda"
+        n += 1
+    }
+    if c.factotumSock.len > 0 {
+        a[n] = "--factotum-sock"
+        a[n + 1] = c.factotumSock
+        n += 2
+    }
+    if c.egressSock.len > 0 {
+        a[n] = "--egress-sock"
+        a[n + 1] = c.egressSock
+        n += 2
+    }
+    if (command.len == 0 || staged) && !tier2 {
         a[n] = "--ro"
         a[n + 1] = c.dir
         n += 2
@@ -132,10 +328,109 @@ func executeBound(c: &Cell, command: []str, staged: bool) -> i32 uses /proc:exec
             n += 1
         }
     }
+    return n
+}
+
+// Every turn, including model-selected commands, enters this same workspace.
+// No command can replace the policy flags. The only shell fragment is fixed.
+func execute(c: &Cell, command: []str) -> i32 uses /proc:exec, /io/stderr:wo {
+    return executeBoundEx(c, command, false, false)
+}
+
+func executeBound(c: &Cell, command: []str, staged: bool) -> i32 uses /proc:exec, /io/stderr:wo {
+    return executeBoundEx(c, command, staged, false)
+}
+
+func executeBoundEx(c: &Cell, command: []str, staged: bool, extraKuda: bool) -> i32 uses /proc:exec, /io/stderr:wo {
+    var a: [64]str
+    let n = buildCellsRunArgs(c, command, staged, extraKuda, a[..])
     return invoke(a[0..n])
 }
 
-func drive(c: &Cell, payload: []u8) -> i32 uses /fs:rw, /proc:exec, /io/stderr:wo {
+func driveTier2(c: &Cell, payload: []u8) -> i32 uses /env:ro, /fs:rw, /proc:exec, /rand:ro, /io/stderr:wo {
+    var stageBuf: [768]u8
+    let stage = vmStageDir(c.name, stageBuf[..])
+    if stage.len == 0 || !fs.exists(stage) {
+        eprintln("inu: Tier-2 workspace stage not available")
+        return 125
+    }
+    var stageLinkChk: [64]u8
+    if fs.readlink(stage, stageLinkChk[..]).err == 0 {
+        eprintln("inu: refusing symlink Tier-2 workspace stage")
+        return 125
+    }
+    var reqNonceBuf: [32]u8
+    let reqNonce = freshNonceHex(reqNonceBuf[..])
+    if reqNonce.len != 32 {
+        eprintln("inu: cannot generate random Tier-2 staging nonce")
+        return 125
+    }
+    var reqRelBuf: [64]u8
+    var reqFullBuf: [832]u8
+    let reqRel = concat(".inu_req_", reqNonce, reqRelBuf[..])
+    var rw = text.NewStringBuilder(reqFullBuf[..])
+    if !rw.Append(stage) || !rw.Append("/") || !rw.Append(reqRel) {
+        return 125
+    }
+    let reqFull = rw.String()
+    if !writeExclusive(reqFull, payload, 0o400) {
+        eprintln("inu: cannot write Tier-2 adapter input exclusively")
+        return 125
+    }
+    defer fs.unlink(reqFull)
+
+    var relReqArgBuf: [80]u8
+    let relReqArg = concat("./", reqRel, relReqArgBuf[..])
+    var guestBinBuf: [128]u8
+    var adpNonceBuf: [32]u8
+    var adpRelBuf: [64]u8
+    var adpFullBuf: [832]u8
+    var relAdpArgBuf: [80]u8
+    var targetBin = ""
+    var stagedAdp = ""
+    if c.driverPath.len > 0 && isDynamicElf(c.driverPath) {
+        targetBin = guestSystemBinary(c.driverPath, guestBinBuf[..])
+        if targetBin.len == 0 {
+            eprintln("inu: dynamically linked host adapter is not supported inside Tier-2 KVM guest; use a static binary or shell script")
+            return 125
+        }
+    } else {
+        let adpNonce = freshNonceHex(adpNonceBuf[..])
+        if adpNonce.len != 32 {
+            eprintln("inu: cannot generate random Tier-2 adapter nonce")
+            return 125
+        }
+        let adpRel = concat(".inu_adp_", adpNonce, adpRelBuf[..])
+        var aw = text.NewStringBuilder(adpFullBuf[..])
+        if !aw.Append(stage) || !aw.Append("/") || !aw.Append(adpRel) {
+            return 125
+        }
+        stagedAdp = aw.String()
+        if !stageDriverExclusive(c.adapter, stagedAdp) {
+            eprintln("inu: cannot stage Tier-2 adapter exclusively")
+            return 125
+        }
+        targetBin = concat("./", adpRel, relAdpArgBuf[..])
+    }
+    defer {
+        if stagedAdp.len > 0 {
+            fs.unlink(stagedAdp)
+        }
+    }
+    let cmd = ["/bin/sh", "-c", "exec \"$1\" < \"$2\"", "inu", targetBin, relReqArg]
+    let rc = execute(c, cmd[..])
+    if clipped {
+        eprintln("inu: adapter reply reached the 64 KiB Cells limit")
+        responseLen = 0
+        return 125
+    }
+    return rc
+}
+
+func drive(c: &Cell, payload: []u8) -> i32 uses /env:ro, /fs:rw, /proc:exec, /rand:ro, /io/stderr:wo {
+    if c.tier == "2" {
+        return driveTier2(c, payload)
+    }
     let size = fs.write_file(c.request, payload)
     if size.err != 0 || size.val != payload.len {
         eprintln("inu: cannot write adapter input")
@@ -149,6 +444,35 @@ func drive(c: &Cell, payload: []u8) -> i32 uses /fs:rw, /proc:exec, /io/stderr:w
         return 125
     }
     return rc
+}
+
+func makeCell(
+    cfg: &Config,
+    space: str,
+    dir: str,
+    agentName: str,
+    mut exeBuf: []mut u8,
+    mut kudaBuf: []mut u8,
+    mut reqBuf: []mut u8,
+    mut envBuf: []mut u8,
+) -> Cell {
+    let tier = if cfg.tier == "2" { "2" } else { "1" }
+    return Cell.{
+        name: space,
+        timeout: cfg.timeout,
+        dir: dir,
+        adapter: concat(dir, "/adapter", exeBuf),
+        kudaBin: concat(dir, "/kuda", kudaBuf),
+        driverPath: cfg.driver,
+        request: concat(dir, "/request", reqBuf),
+        agent: concat("INU_AGENT=", agentName, envBuf),
+        tier: tier,
+        warm: cfg.warm,
+        vmPoolSock: cfg.vmPoolSock,
+        kuda: cfg.kuda,
+        factotumSock: cfg.factotumSock,
+        egressSock: cfg.egressSock,
+    }
 }
 
 func result(t: &Task, space: str, rc: i32, data: []u8, report: bool) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw {
@@ -184,7 +508,7 @@ func result(t: &Task, space: str, rc: i32, data: []u8, report: bool) -> i32 uses
     return rc
 }
 
-func runTask(cfg: &Config, t: &Task) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+func runTask(cfg: &Config, t: &Task) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, /proc:exec, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var dirBuf: [512]u8
     let dir = privateDir(dirBuf[..])
     if dir.len == 0 {
@@ -197,6 +521,7 @@ func runTask(cfg: &Config, t: &Task) -> i32 uses /net:rw, /env:ro, /io/stdin:ro,
         return failUsage("use a short absolute TMPDIR")
     }
     var exeBuf: [512]u8
+    var kudaBuf: [512]u8
     var reqBuf: [512]u8
     var envBuf: [64]u8
     var nameBuf: [64]u8
@@ -207,10 +532,11 @@ func runTask(cfg: &Config, t: &Task) -> i32 uses /net:rw, /env:ro, /io/stdin:ro,
         concat(suffix, t.name, nameBuf[..])
     }
     activeSession = concat("", space, activeBuf[..])
-    let c = Cell.{ name: space, timeout: cfg.timeout, dir: dir, adapter: concat(dir, "/adapter", exeBuf[..]), request: concat(dir, "/request", reqBuf[..]), agent: concat("INU_AGENT=", t.name, envBuf[..]) }
+    let c = makeCell(cfg, space, dir, t.name, exeBuf[..], kudaBuf[..], reqBuf[..], envBuf[..])
     defer {
         fs.unlink(c.request)
         fs.unlink(c.adapter)
+        fs.unlink(c.kudaBin)
     }
     let external = cfg.backend == "--stdio" || cfg.backend == "--local"
     if !external && !stageDriver(cfg.driver, c.adapter) {
@@ -248,6 +574,12 @@ func runTask(cfg: &Config, t: &Task) -> i32 uses /net:rw, /env:ro, /io/stdin:ro,
         return failUsage("check session mode, completed plan and saved verification command. Plan and review require --local or --stdio")
     }
     if cfg.session.len == 0 {
+        var digBuf: [64]u8
+        var dummyFiles: [16]u8
+        var dummyLen = 0usize
+        if computeTreeDigest(cwd, digBuf[..], dummyFiles[0..0], &mut dummyLen) {
+            let _ = saveBaseMeta(cwd, digBuf[..].as_str())
+        }
         if !saveLine(encodeTask(t, record[..])) {
             return failUsage("cannot save assignment")
         }
@@ -268,7 +600,7 @@ func runTask(cfg: &Config, t: &Task) -> i32 uses /net:rw, /env:ro, /io/stdin:ro,
     if !cfg.report {
         eprintln("inu: inspect changes with cells ws diff {}", space)
     }
-    if external {
+    if external || c.tier == "2" {
         var probe: [1]str
         probe[0] = "/bin/true"
         let rc = execute(&c, probe[..])

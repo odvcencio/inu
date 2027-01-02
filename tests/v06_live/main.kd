@@ -1,0 +1,912 @@
+pkg main
+
+import (
+    std.fs as stdfs
+    std.json
+    std.text
+)
+
+var rootBuf: [512]u8
+var projBuf: [512]u8
+var stateBuf: [512]u8
+var binBuf: [512]u8
+var pathEnvBuf: [16384]u8
+var homeEnvBuf: [600]u8
+var stateEnvBuf: [600]u8
+var tmpEnvBuf: [600]u8
+var xdgEnvBuf: [600]u8
+var outBuf: [524288]u8
+var auxBuf: [262144]u8
+var reqBuf: [262144]u8
+var tapeBuf: [524288]u8
+
+var root: str
+var proj: str
+var stateDir: str
+var bin: str
+var pathEnv: str
+var homeEnv: str
+var stateEnv: str
+var tmpEnv: str
+var xdgEnv: str
+
+func fieldVal(data: []u8, name: str) -> []u8 {
+    let span = json.Field(data, name.bytes()) ?? json.JsonSpan.{  }
+    return data[span.start..span.end]
+}
+
+func fieldStr(data: []u8, name: str, mut dst: []mut u8) -> str {
+    let raw = fieldVal(data, name)
+    if raw.len < 2 || raw[0] != 34u8 {
+        return ""
+    }
+    if raw.len == 2 {
+        return ""
+    }
+    return (json.UnescapeString(raw, dst) ?? b"").as_str()
+}
+
+func lastLine(data: []u8) -> []u8 {
+    var end = data.len
+    while end > 0 && (data[end - 1] == 10u8 || data[end - 1] == 13u8) {
+        end -= 1
+    }
+    var start = end
+    while start > 0 && data[start - 1] != 10u8 {
+        start -= 1
+    }
+    return data[start..end]
+}
+
+func firstLine(data: []u8) -> []u8 {
+    var end = 0usize
+    while end < data.len && data[end] != 10u8 {
+        end += 1
+    }
+    return text.TrimAscii(data[0..end])
+}
+
+func runInDir(dir: str, cmd: []str, stdinData: []u8, mut dst: []mut u8, outLen: &mut usize) -> i32 uses /proc:exec {
+    var argv: [48]str
+    argv[0] = "-i"
+    argv[1] = "-C"
+    argv[2] = dir
+    argv[3] = pathEnv
+    argv[4] = homeEnv
+    argv[5] = stateEnv
+    argv[6] = tmpEnv
+    argv[7] = xdgEnv
+    for j in 0..cmd.len {
+        argv[8 + j] = cmd[j]
+    }
+    *outLen = 0
+    return proc.run("/usr/bin/env", argv[0..8 + cmd.len], stdinData, dst, outLen, 120000) ?? 125i32
+}
+
+func runCmd(cmd: []str, stdinData: []u8, mut dst: []mut u8, outLen: &mut usize) -> i32 uses /proc:exec {
+    return runInDir(proj, cmd, stdinData, dst, outLen)
+}
+
+func rmWorkspace(ws: str) uses /proc:exec {
+    if ws.len == 0 {
+        return
+    }
+    var n = 0usize
+    let cmd = ["cells", "ws", "rm", ws]
+    let _ = runCmd(cmd[..], b"", auxBuf[..], &mut n)
+}
+
+func setup() -> bool uses /proc:exec, /fs:rw, /env:ro {
+    var cwdBuf: [512]u8
+    let cwd = proc.cell_here(cwdBuf[..])
+    if cwd.len == 0 || !str.starts_with(cwd, "/") {
+        return false
+    }
+    bin = format(binBuf[..], "{}/dist/inu", cwd) ?? ""
+    if !fs.exists(bin) {
+        return false
+    }
+    let mk = ["-d", "-t", "inu-v06.XXXXXXXX"]
+    var n = 0usize
+    let rc = proc.run("/usr/bin/mktemp", mk[..], b"", rootBuf[..], &mut n, 5000) ?? -1i32
+    if rc != 0 || n == 0 {
+        return false
+    }
+    root = text.TrimAscii(rootBuf[0..n]).as_str()
+    proj = format(projBuf[..], "{}/proj", root) ?? ""
+    stateDir = format(stateBuf[..], "{}/state", root) ?? ""
+    let origPath = os.env("PATH") ?? "/usr/bin:/bin"
+    let home = os.env("HOME") ?? root
+    pathEnv = if home.len > 0 && str.starts_with(home, "/") {
+        format(pathEnvBuf[..], "PATH={}/.local/bin:{}", home, origPath) ?? ""
+    } else {
+        format(pathEnvBuf[..], "PATH={}", origPath) ?? ""
+    }
+    homeEnv = format(homeEnvBuf[..], "HOME={}", home) ?? ""
+    stateEnv = format(stateEnvBuf[..], "CELLS_STATE_DIR={}", stateDir) ?? ""
+    tmpEnv = format(tmpEnvBuf[..], "TMPDIR={}", root) ?? ""
+    xdgEnv = format(xdgEnvBuf[..], "XDG_CACHE_HOME={}/cache", root) ?? ""
+    if fs.mkdir_all(proj).err != 0 || fs.mkdir_all(stateDir).err != 0 {
+        return false
+    }
+    var inpBuf: [560]u8
+    let inp = format(inpBuf[..], "{}/input", proj) ?? ""
+    return (fs.write_file(inp, b"original\n") ?? 0usize) == 9
+}
+
+func cleanupRoot() uses /proc:exec {
+    if root.len == 0 || !str.contains(root, "/inu-v06.") {
+        return
+    }
+    var n = 0usize
+    let cmd = ["/bin/rm", "-rf", root]
+    let _ = proc.run("/bin/rm", cmd[1..3], b"", auxBuf[..], &mut n, 10000)
+}
+
+func testCliValidationAndSwarmEmit() -> bool uses /proc:exec, /fs:rw, /net:rw, /io/stdout:wo, /io/stderr:wo {
+    var n = 0usize
+    var regBuf: [560]u8
+    var sockBuf: [560]u8
+    var uaddrBuf: [600]u8
+    let reg = format(regBuf[..], "{}/not-a-sock", root) ?? ""
+    let sock = format(sockBuf[..], "{}/cap.sock", root) ?? ""
+    let _ = fs.write_file(reg, b"plain")
+    let uaddr = format(uaddrBuf[..], "unix:{}", sock) ?? ""
+    let lfd = net.listen(uaddr) ?? -1i32
+    if lfd < 0 {
+        eprintln("FAIL: could not bind test unix socket {}", sock)
+        return false
+    }
+    defer {
+        net.close(lfd)
+        fs.unlink(sock)
+        fs.unlink(reg)
+    }
+
+    // 1. Offline Tier-1 harness with --kuda succeeds and returns JSON.
+    let c1 = [bin, "-p", "hello-v06", "--harness", "/bin/cat", "--tier=1", "--kuda", "--json"]
+    if runCmd(c1[..], b"", outBuf[..], &mut n) != 0 {
+        eprintln("FAIL: tier-1 harness run failed: {}", outBuf[0..n].as_str())
+        return false
+    }
+    var ws1Buf: [64]u8
+    let ws1 = fieldStr(outBuf[0..n], "workspace", ws1Buf[..])
+    defer rmWorkspace(ws1)
+    if ws1.len == 0 || fieldVal(outBuf[0..n], "output").as_str() != "\"hello-v06\"" {
+        eprintln("FAIL: tier-1 harness JSON mismatch: {}", outBuf[0..n].as_str())
+        return false
+    }
+
+    // 1b. Tier-1 --model + --kuda must NOT execute the model script as the kuda compiler (MEDIUM #1 regression).
+    var mockModelBuf: [560]u8
+    let mockModel = format(mockModelBuf[..], "{}/mock-model.sh", root) ?? ""
+    let mockBody = "#!/bin/sh\nif [ \"$#\" -gt 0 ]; then\n  echo \"COLLISION_EXECUTED_MODEL_AS_KUDA\" >&2\n  exit 99\nfi\nif grep -q '\"steps\":\\[\\]'; then\n  printf '%s\\n' '{\"kuda\":\"println(\\\"kuda-not-model\\\")\"}'\nelse\n  printf '%s\\n' '{\"final\":\"model-plus-kuda-ok\"}'\nfi\n"
+    let _ = fs.write_file(mockModel, mockBody.bytes())
+    let _ = fs.chmod(mockModel, 0o700)
+    defer fs.unlink(mockModel)
+    let mkCmd = [bin, "-p", "run kuda with model", "--model", mockModel, "--kuda", "--tier=1", "--json"]
+    if runCmd(mkCmd[..], b"", outBuf[..], &mut n) != 0 {
+        eprintln("FAIL: --model + --kuda failed: {}", outBuf[0..n].as_str())
+        return false
+    }
+    var wsMkBuf: [64]u8
+    let wsMk = fieldStr(outBuf[0..n], "workspace", wsMkBuf[..])
+    defer rmWorkspace(wsMk)
+    if fieldVal(outBuf[0..n], "output").as_str() != "\"model-plus-kuda-ok\"" {
+        eprintln("FAIL: --model + --kuda output mismatch: {}", outBuf[0..n].as_str())
+        return false
+    }
+    let expMk = [bin, "session", "export", wsMk]
+    let _ = runCmd(expMk[..], b"", auxBuf[..], &mut n)
+    if !str.contains(auxBuf[0..n].as_str(), "kuda-not-model") || str.contains(auxBuf[0..n].as_str(), "COLLISION") {
+        eprintln("FAIL: --model + --kuda did not run real kuda compiler: {}", auxBuf[0..n].as_str())
+        return false
+    }
+
+    // 2. Fail-closed CLI rejections.
+    let b1 = [bin, "-p", "x", "--harness", "/bin/cat", "--tier=0"]
+    let b2 = [bin, "-p", "x", "--harness", "/bin/cat", "--tier=3"]
+    let b3 = [bin, "-p", "x", "--harness", "/bin/cat", "--warm"]
+    let b4 = [bin, "-p", "x", "--harness", "/bin/cat", "--vm-pool-sock", sock]
+    let b5 = [bin, "-p", "x", "--harness", "/bin/cat", "--factotum-sock", reg]
+    let b6 = [bin, "-p", "x", "--harness", "/bin/cat", "--egress-sock", root]
+    let b7 = [bin, "-p", "x", "--local", "gpt-4o", "--egress-model-sock", reg, "--egress-url", "https://api.openai.com/v1/chat/completions"]
+    let b8 = [bin, "-p", "x", "--harness", "/bin/cat", "--egress-sock", sock, "--egress-url", "https://api.openai.com/v1/chat/completions"]
+    let b9 = [bin, "-p", "x", "--local", "gpt-4o", "--egress-url", "https://api.openai.com/v1/chat/completions"]
+    let b10 = [bin, "-p", "x", "--local", "gpt-4o", "--peer", "100.64.0.1:8421", "--egress-sock", sock, "--egress-url", "https://api.openai.com/v1/chat/completions"]
+    if runCmd(b1[..], b"", outBuf[..], &mut n) != 2 ||
+       runCmd(b2[..], b"", outBuf[..], &mut n) != 2 ||
+       runCmd(b3[..], b"", outBuf[..], &mut n) != 2 ||
+       runCmd(b4[..], b"", outBuf[..], &mut n) != 2 ||
+       runCmd(b5[..], b"", outBuf[..], &mut n) != 2 ||
+       runCmd(b6[..], b"", outBuf[..], &mut n) != 2 ||
+       runCmd(b7[..], b"", outBuf[..], &mut n) != 2 ||
+       runCmd(b8[..], b"", outBuf[..], &mut n) != 2 ||
+       runCmd(b9[..], b"", outBuf[..], &mut n) != 2 ||
+       runCmd(b10[..], b"", outBuf[..], &mut n) != 2 {
+        eprintln("FAIL: expected fail-closed exit 2 on invalid CLI flags")
+        return false
+    }
+
+    // 3. Swarm --emit forwards Tier-2 warm KVM, sockets, and egress-url into valid .eus recipe.
+    let em = [bin, "swarm", "--emit", "--local", "gpt-4o", "--tier=2", "--warm", "--vm-pool-sock", sock, "--kuda", "--factotum-sock", sock, "--egress-sock", sock, "--egress-model-sock", sock, "--egress-url", "https://api.openai.com/v1/chat/completions"]
+    let job = b"{\"name\":\"birch\",\"prompt\":\"check files\"}\n"
+    if runCmd(em[..], job, outBuf[..], &mut n) != 0 {
+        eprintln("FAIL: swarm --emit failed: {}", outBuf[0..n].as_str())
+        return false
+    }
+    let recipe = outBuf[0..n].as_str()
+    if !str.contains(recipe, "\"--tier\", \"2\"") ||
+       !str.contains(recipe, "\"--warm\"") ||
+       !str.contains(recipe, "\"--vm-pool-sock\"") ||
+       !str.contains(recipe, "\"--kuda\"") ||
+       !str.contains(recipe, "\"--factotum-sock\"") ||
+       !str.contains(recipe, "\"--egress-sock\"") ||
+       !str.contains(recipe, "\"--egress-model-sock\"") ||
+       !str.contains(recipe, "\"--egress-url\", \"https://api.openai.com/v1/chat/completions\"") {
+        eprintln("FAIL: swarm --emit missing expected flags:\n{}", recipe)
+        return false
+    }
+    var eusBuf: [560]u8
+    let eusFile = format(eusBuf[..], "{}/swarm.eus", root) ?? ""
+    let _ = fs.write_file(eusFile, outBuf[0..n])
+    defer fs.unlink(eusFile)
+    let chk = ["eusocia", "check", eusFile]
+    if runCmd(chk[..], b"", auxBuf[..], &mut n) != 0 {
+        eprintln("FAIL: eusocia check rejected emitted recipe: {}", auxBuf[0..n].as_str())
+        return false
+    }
+    println("PASS cli_validation_and_swarm_emit")
+    return true
+}
+
+func readSockLine(fd: i32, mut dst: []mut u8) -> usize uses /net:rw {
+    var total = 0usize
+    while total < dst.len {
+        let rr = net.read_timeout(fd, dst[total..dst.len], 5000u32)
+        if rr.err != 0 || rr.val == 0 {
+            break
+        }
+        total += rr.val
+        for k in 0..total {
+            if dst[k] == 10u8 {
+                return k
+            }
+        }
+    }
+    return 0
+}
+
+func writeAllSock(fd: i32, data: []u8) -> bool uses /net:rw {
+    var sent = 0usize
+    while sent < data.len {
+        let wr = net.write_timeout(fd, data[sent..data.len], 5000u32)
+        if wr.err != 0 || wr.val == 0 {
+            return false
+        }
+        sent += wr.val
+    }
+    return true
+}
+
+func waitProc(pid: i32, timeoutMs: u64) -> (bool, i32) uses /proc:exec, /clock:ro {
+    let start = clock.mono_ns()
+    var status = 125i32
+    while true {
+        let r = proc.wait_nb(pid, &mut status)
+        if r.err != 0 {
+            return (false, 125)
+        }
+        if r.val {
+            return (true, status)
+        }
+        if (clock.mono_ns() - start) / 1000000u64 >= timeoutMs {
+            let _ = proc.kill(pid, 9)
+            return (false, 124)
+        }
+        clock.sleep_ms(5)
+    }
+    return (false, 125)
+}
+
+func testEgressMockLive() -> bool uses /proc:exec, /fs:rw, /net:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var sockBuf: [560]u8
+    var uaddrBuf: [600]u8
+    var logBuf: [560]u8
+    let sock = format(sockBuf[..], "{}/egress.sock", root) ?? ""
+    let uaddr = format(uaddrBuf[..], "unix:{}", sock) ?? ""
+    let logFile = format(logBuf[..], "{}/egress.out", root) ?? ""
+    let lfd = net.listen(uaddr) ?? -1i32
+    if lfd < 0 {
+        eprintln("FAIL: cannot listen on {}", sock)
+        return false
+    }
+    defer {
+        net.close(lfd)
+        fs.unlink(sock)
+        fs.unlink(logFile)
+    }
+
+    // Sub-test A: 2-turn OpenAI tool loop over --egress-model-sock (zero API keys on wire).
+    let env = [pathEnv, homeEnv, stateEnv, tmpEnv, xdgEnv]
+    let argsA = ["--local", "gpt-4o", "--egress-model-sock", sock, "--egress-url", "https://api.openai.com/v1/chat/completions", "--json", "-p", "read input via egress"]
+    let chA = proc.start(bin, argsA[..], env[..], proj, "", logFile, logFile)
+    if chA.err != 0 {
+        eprintln("FAIL: could not start inu for OpenAI egress test")
+        return false
+    }
+
+    // Turn 1: expect POST to OpenAI URL, zero auth headers, reply with /bin/cat input.
+    let cfd1 = net.accept_timeout(lfd, 15000u32) ?? -1i32
+    if cfd1 < 0 {
+        let _ = proc.kill(chA.val, 9)
+        eprintln("FAIL: OpenAI egress turn 1 did not connect")
+        return false
+    }
+    let n1 = readSockLine(cfd1, reqBuf[..])
+    let wire1 = reqBuf[0..n1].as_str()
+    let ok1 = n1 > 0 &&
+        str.contains(wire1, "\"method\":\"POST\"") &&
+        str.contains(wire1, "\"url\":\"https://api.openai.com/v1/chat/completions\"") &&
+        str.contains(wire1, "\"Content-Type\":\"application/json\"") &&
+        !str.contains(wire1, "Authorization") &&
+        !str.contains(wire1, "x-api-key") &&
+        !str.contains(wire1, "Bearer")
+    let resp1 = b"200\n{\"choices\":[{\"message\":{\"content\":\"{\\\"argv\\\":[\\\"/bin/cat\\\",\\\"input\\\"]}\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}"
+    let _ = writeAllSock(cfd1, resp1)
+    net.close(cfd1)
+    if !ok1 {
+        let _ = proc.kill(chA.val, 9)
+        eprintln("FAIL: OpenAI turn 1 wire protocol invalid: {}", wire1)
+        return false
+    }
+
+    // Turn 2: expect tool output "original\n" inside body, reply with final answer.
+    let cfd2 = net.accept_timeout(lfd, 15000u32) ?? -1i32
+    if cfd2 < 0 {
+        let _ = proc.kill(chA.val, 9)
+        eprintln("FAIL: OpenAI egress turn 2 did not connect")
+        return false
+    }
+    let n2 = readSockLine(cfd2, reqBuf[..])
+    let wire2 = reqBuf[0..n2].as_str()
+    let ok2 = n2 > 0 && str.contains(wire2, "original") && !str.contains(wire2, "Authorization")
+    let resp2 = b"200\n{\"choices\":[{\"message\":{\"content\":\"{\\\"final\\\":\\\"egress-openai-ok\\\"}\"},\"finish_reason\":\"stop\"}]}"
+    let _ = writeAllSock(cfd2, resp2)
+    net.close(cfd2)
+    let (doneA, rcA) = waitProc(chA.val, 15000u64)
+    let outLenA = stdfs.ReadFileAll(logFile, outBuf[..]) ?? 0usize
+    var wsABuf: [64]u8
+    let wsA = fieldStr(lastLine(outBuf[0..outLenA]), "workspace", wsABuf[..])
+    defer rmWorkspace(wsA)
+    if !doneA || rcA != 0 || !ok2 || fieldVal(lastLine(outBuf[0..outLenA]), "output").as_str() != "\"egress-openai-ok\"" {
+        eprintln("FAIL: OpenAI egress run failed rc={} out={}", rcA, outBuf[0..outLenA].as_str())
+        return false
+    }
+
+    // Sub-test B: Anthropic /v1/messages via --egress-sock + --egress-url (zero x-api-key on wire).
+    let argsB = ["--local", "claude-sonnet", "--egress-sock", sock, "--egress-url", "https://api.anthropic.com/v1/messages", "--json", "-p", "anthropic egress check"]
+    let chB = proc.start(bin, argsB[..], env[..], proj, "", logFile, logFile)
+    if chB.err != 0 {
+        eprintln("FAIL: could not start inu for Anthropic egress test")
+        return false
+    }
+    let cfdB = net.accept_timeout(lfd, 15000u32) ?? -1i32
+    if cfdB < 0 {
+        let _ = proc.kill(chB.val, 9)
+        eprintln("FAIL: Anthropic egress did not connect")
+        return false
+    }
+    let nB = readSockLine(cfdB, reqBuf[..])
+    let wireB = reqBuf[0..nB].as_str()
+    let okB = nB > 0 &&
+        str.contains(wireB, "\"anthropic-version\":\"2023-06-01\"") &&
+        !str.contains(wireB, "x-api-key") &&
+        !str.contains(wireB, "Authorization")
+    let respB = b"200\n{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"{\\\"final\\\":\\\"egress-anthropic-ok\\\"}\"}],\"usage\":{\"input_tokens\":12,\"output_tokens\":4}}"
+    let _ = writeAllSock(cfdB, respB)
+    net.close(cfdB)
+    let (doneB, rcB) = waitProc(chB.val, 15000u64)
+    let outLenB = stdfs.ReadFileAll(logFile, outBuf[..]) ?? 0usize
+    var wsBBuf: [64]u8
+    let wsB = fieldStr(lastLine(outBuf[0..outLenB]), "workspace", wsBBuf[..])
+    defer rmWorkspace(wsB)
+    if !doneB || rcB != 0 || !okB || fieldVal(lastLine(outBuf[0..outLenB]), "output").as_str() != "\"egress-anthropic-ok\"" {
+        eprintln("FAIL: Anthropic egress run failed rc={} out={}", rcB, outBuf[0..outLenB].as_str())
+        return false
+    }
+
+    // Sub-test C: 402 EUS5101 budget exceeded fails closed with exit 125.
+    let argsC = ["--local", "gpt-4o", "--egress-model-sock", sock, "--egress-url", "https://api.openai.com/v1/chat/completions", "--json", "-p", "budget exceeded test"]
+    let chC = proc.start(bin, argsC[..], env[..], proj, "", logFile, logFile)
+    if chC.err != 0 {
+        return false
+    }
+    let cfdC = net.accept_timeout(lfd, 15000u32) ?? -1i32
+    if cfdC < 0 {
+        let _ = proc.kill(chC.val, 9)
+        return false
+    }
+    let _ = readSockLine(cfdC, reqBuf[..])
+    let _ = writeAllSock(cfdC, b"402\n{\"error\":\"EUS5101: gateway budget exceeded\"}")
+    net.close(cfdC)
+    let (doneC, rcC) = waitProc(chC.val, 15000u64)
+    let outLenC = stdfs.ReadFileAll(logFile, outBuf[..]) ?? 0usize
+    var wsCBuf: [64]u8
+    let wsC = fieldStr(lastLine(outBuf[0..outLenC]), "workspace", wsCBuf[..])
+    defer rmWorkspace(wsC)
+    if !doneC || rcC != 125 || !str.contains(outBuf[0..outLenC].as_str(), "402 EUS5101") {
+        eprintln("FAIL: 402 budget check failed rc={} out={}", rcC, outBuf[0..outLenC].as_str())
+        return false
+    }
+
+    // Sub-test D: 403 EUS5102 allowlist deny fails closed with exit 125.
+    let argsD = ["--local", "gpt-4o", "--egress-model-sock", sock, "--egress-url", "https://evil.example/v1/chat/completions", "--json", "-p", "deny test"]
+    let chD = proc.start(bin, argsD[..], env[..], proj, "", logFile, logFile)
+    if chD.err != 0 {
+        return false
+    }
+    let cfdD = net.accept_timeout(lfd, 15000u32) ?? -1i32
+    if cfdD < 0 {
+        let _ = proc.kill(chD.val, 9)
+        return false
+    }
+    let _ = readSockLine(cfdD, reqBuf[..])
+    let _ = writeAllSock(cfdD, b"403\n{\"error\":\"EUS5102: gateway egress denied\"}")
+    net.close(cfdD)
+    let (doneD, rcD) = waitProc(chD.val, 15000u64)
+    let outLenD = stdfs.ReadFileAll(logFile, outBuf[..]) ?? 0usize
+    var wsDBuf: [64]u8
+    let wsD = fieldStr(lastLine(outBuf[0..outLenD]), "workspace", wsDBuf[..])
+    defer rmWorkspace(wsD)
+    if !doneD || rcD != 125 || !str.contains(outBuf[0..outLenD].as_str(), "403 EUS5102") {
+        eprintln("FAIL: 403 deny check failed rc={} out={}", rcD, outBuf[0..outLenD].as_str())
+        return false
+    }
+
+    println("PASS egress_unix_socket_openai_anthropic_402_and_403")
+    return true
+}
+
+func testTapeReplayAndTimeTravel(tapeFileOut: &mut str, mut tapePathBuf: []mut u8) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var n = 0usize
+    // 1. Run a 3-step deterministic stdio session (argv write, argv append, kuda script).
+    var flowBuf: [2048]u8
+    var fb = text.NewStringBuilder(flowBuf[..])
+    let _ = fb.Append("{\"name\":\"oak\",\"prompt\":\"build three steps\"}\n")
+    let _ = fb.Append("{\"argv\":[\"/bin/sh\",\"-c\",\"echo step0-$INU_AGENT > step1.txt && cat step1.txt\"]}\n")
+    let _ = fb.Append("{\"argv\":[\"/bin/sh\",\"-c\",\"echo step1-data > step2.txt && cat input step2.txt\"]}\n")
+    let _ = fb.Append("{\"kuda\":\"let d = fs.mmap_ro(\\\"step1.txt\\\")?\\ndefer fs.munmap(d)\\nprintln(\\\"kuda:{}\\\", text.TrimAscii(d).as_str())\"}\n")
+    let _ = fb.Append("{\"final\":\"three-steps-done\"}\n")
+    let stdinFlow = fb.String()
+    let runStdio = [bin, "run", "--stdio"]
+    if runCmd(runStdio[..], stdinFlow.bytes(), outBuf[..], &mut n) != 0 {
+        eprintln("FAIL: initial stdio session failed: {}", outBuf[0..n].as_str())
+        return false
+    }
+    var origWsBuf: [64]u8
+    let origWs = fieldStr(lastLine(outBuf[0..n]), "workspace", origWsBuf[..])
+    defer rmWorkspace(origWs)
+    if origWs.len == 0 || fieldVal(lastLine(outBuf[0..n]), "output").as_str() != "\"three-steps-done\"" {
+        eprintln("FAIL: unexpected initial stdio result: {}", outBuf[0..n].as_str())
+        return false
+    }
+
+    // 2. Export deterministic tape to file (also verify --output=FILE syntax).
+    let tapePath = format(tapePathBuf, "{}/run.tape", root) ?? ""
+    *tapeFileOut = tapePath
+    var outFlagBuf: [600]u8
+    let outFlag = format(outFlagBuf[..], "--output={}", tapePath) ?? ""
+    let expCmd = [bin, "tape", "export", origWs, outFlag]
+    if runCmd(expCmd[..], b"", outBuf[..], &mut n) != 0 {
+        eprintln("FAIL: tape export --output=FILE failed: {}", outBuf[0..n].as_str())
+        return false
+    }
+    let tapeLen = stdfs.ReadFileAll(tapePath, tapeBuf[..]) ?? 0usize
+    if tapeLen == 0 {
+        eprintln("FAIL: exported tape empty")
+        return false
+    }
+    let tapeStr = tapeBuf[0..tapeLen].as_str()
+    if !str.contains(tapeStr, "\"format\":\"inu.tape/v1\"") ||
+       !str.contains(tapeStr, "\"base_digest\":\"") ||
+       !str.contains(tapeStr, "\"workspace_digest\":\"") ||
+       !str.contains(tapeStr, "\"final\":\"three-steps-done\"") ||
+       !str.contains(tapeStr, "\"kind\":\"kuda\"") {
+        eprintln("FAIL: exported tape missing required fields: {}", tapeStr)
+        return false
+    }
+
+    // 3. Full offline replay from exported tape file (ZERO LLM calls, no INU_HARNESS).
+    let repFile = [bin, "replay", tapePath, "--json"]
+    if runCmd(repFile[..], b"", outBuf[..], &mut n) != 0 {
+        eprintln("FAIL: offline replay from tape file failed: {}", outBuf[0..n].as_str())
+        return false
+    }
+    var repWs1Buf: [64]u8
+    let repWs1 = fieldStr(outBuf[0..n], "workspace", repWs1Buf[..])
+    defer rmWorkspace(repWs1)
+    if repWs1 == origWs ||
+       fieldVal(outBuf[0..n], "matched").as_str() != "true" ||
+       fieldVal(outBuf[0..n], "base_match").as_str() != "true" ||
+       fieldVal(outBuf[0..n], "diff_match").as_str() != "true" ||
+       fieldVal(outBuf[0..n], "steps_matched").as_str() != "3" ||
+       fieldVal(outBuf[0..n], "first_divergence").as_str() != "null" {
+        eprintln("FAIL: offline tape replay mismatch: {}", outBuf[0..n].as_str())
+        return false
+    }
+
+    // 4. Full offline replay directly from session ID.
+    let repSess = [bin, "replay", origWs, "--json"]
+    if runCmd(repSess[..], b"", outBuf[..], &mut n) != 0 {
+        eprintln("FAIL: offline replay from session ID failed: {}", outBuf[0..n].as_str())
+        return false
+    }
+    var repWs2Buf: [64]u8
+    let repWs2 = fieldStr(outBuf[0..n], "workspace", repWs2Buf[..])
+    defer rmWorkspace(repWs2)
+    if fieldVal(outBuf[0..n], "matched").as_str() != "true" {
+        eprintln("FAIL: session replay mismatch: {}", outBuf[0..n].as_str())
+        return false
+    }
+
+    // 5. Divergence detection: mutate project input in a separate copy -> step 1 output diverges!
+    var mutDirBuf: [560]u8
+    var mutFileBuf: [600]u8
+    let mutDir = format(mutDirBuf[..], "{}/proj-mut", root) ?? ""
+    let _ = fs.mkdir_all(mutDir)
+    let mutInp = format(mutFileBuf[..], "{}/input", mutDir) ?? ""
+    let _ = fs.write_file(mutInp, b"MUTATED\n")
+    let repDiv = [bin, "replay", tapePath, "--dir", mutDir, "--json"]
+    if runCmd(repDiv[..], b"", outBuf[..], &mut n) != 1 {
+        eprintln("FAIL: expected exit 1 on diverging replay, got: {}", outBuf[0..n].as_str())
+        return false
+    }
+    var repWs3Buf: [64]u8
+    let repWs3 = fieldStr(outBuf[0..n], "workspace", repWs3Buf[..])
+    defer rmWorkspace(repWs3)
+    let divObj = fieldVal(outBuf[0..n], "first_divergence")
+    if fieldVal(outBuf[0..n], "matched").as_str() != "false" ||
+       fieldVal(outBuf[0..n], "base_match").as_str() != "false" ||
+       fieldVal(divObj, "step").as_str() != "1" ||
+       fieldVal(divObj, "kind").as_str() != "\"output\"" {
+        eprintln("FAIL: wrong divergence details: {}", outBuf[0..n].as_str())
+        return false
+    }
+
+    // 6. Security check: offline replay must reject LLM flags & --override-prompt without --from-step.
+    let badRep1 = [bin, "replay", tapePath, "--local", "gpt-4o"]
+    let badRep2 = [bin, "replay", tapePath, "--override-prompt", "oops"]
+    let badRep3 = [bin, "replay", tapePath, "--from-step", "99", "--stdio"]
+    if runCmd(badRep1[..], b"", outBuf[..], &mut n) != 2 ||
+       runCmd(badRep2[..], b"", outBuf[..], &mut n) != 2 ||
+       runCmd(badRep3[..], b"", outBuf[..], &mut n) != 2 {
+        eprintln("FAIL: replay did not fail closed on invalid flags")
+        return false
+    }
+
+    // 6b. Security check: untrusted tape with base_dir="/etc" must NEVER mount /etc (uses cwd).
+    var evilPathBuf: [560]u8
+    let evilPath = format(evilPathBuf[..], "{}/evil.tape", root) ?? ""
+    let evilTape = "{\"format\":\"inu.tape/v1\",\"session\":\"inuevil000000000oak\",\"assignment\":{\"name\":\"oak\",\"prompt\":\"probe\"},\"base_dir\":\"/etc\",\"base_digest\":\"\",\"base_files\":[],\"steps\":[{\"index\":0,\"kind\":\"argv\",\"decision\":{\"argv\":[\"/bin/ls\",\"input\"]},\"argv\":[\"/bin/ls\",\"input\"],\"exit_code\":0,\"output\":\"input\\n\",\"output_sha256\":\"7d3f9b6284c6f36e77b425cac882e8fbbcc97a4727ec20790853076d0f463453\",\"verification\":false,\"possibly_truncated\":false}],\"messages\":[],\"final\":\"ok\",\"workspace_diff\":\"added=0 modified=0 deleted=0\\n\",\"workspace_digest\":\"\"}\n"
+    let _ = fs.write_file(evilPath, evilTape.bytes())
+    defer fs.unlink(evilPath)
+    let repEvil = [bin, "replay", evilPath, "--json"]
+    if runCmd(repEvil[..], b"", outBuf[..], &mut n) != 0 {
+        eprintln("FAIL: evil base_dir tape failed to stay in cwd: {}", outBuf[0..n].as_str())
+        return false
+    }
+    var evilWsBuf: [64]u8
+    let evilWs = fieldStr(outBuf[0..n], "workspace", evilWsBuf[..])
+    defer rmWorkspace(evilWs)
+    if fieldVal(outBuf[0..n], "matched").as_str() != "true" {
+        eprintln("FAIL: evil base_dir tape unexpectedly did not match cwd: {}", outBuf[0..n].as_str())
+        return false
+    }
+
+    // 6c. Malformed tape step must fail BEFORE creating any workspace (LOW #1 regression).
+    var badTapeBuf: [560]u8
+    let badTapePath = format(badTapeBuf[..], "{}/badstep.tape", root) ?? ""
+    let badTape = "{\"format\":\"inu.tape/v1\",\"assignment\":{\"name\":\"oak\",\"prompt\":\"bad\"},\"steps\":[{\"argv\":[\"relative/not-abs\"],\"exit_code\":0,\"output\":\"\"}]}\n"
+    let _ = fs.write_file(badTapePath, badTape.bytes())
+    defer fs.unlink(badTapePath)
+    let wsListBeforeCmd = ["cells", "ws", "list"]
+    var beforeN = 0usize
+    let _ = runCmd(wsListBeforeCmd[..], b"", auxBuf[..], &mut beforeN)
+    let repBad = [bin, "replay", badTapePath, "--json"]
+    if runCmd(repBad[..], b"", outBuf[..], &mut n) != 2 {
+        eprintln("FAIL: malformed step tape did not fail with exit 2: {}", outBuf[0..n].as_str())
+        return false
+    }
+    var afterN = 0usize
+    let _ = runCmd(wsListBeforeCmd[..], b"", outBuf[..], &mut afterN)
+    if beforeN != afterN {
+        eprintln("FAIL: malformed tape left orphaned workspace! before={} after={}", beforeN, afterN)
+        return false
+    }
+
+    // 7. Time-travel fork (--from-step 1 --override-prompt ... --stdio):
+    // Replays step 0 offline (creating step1.txt), does NOT replay step 1 (no step2.txt),
+    // injects override prompt, and hands live control to --stdio!
+    var forkBuf: [1024]u8
+    var fkb = text.NewStringBuilder(forkBuf[..])
+    let _ = fkb.Append("{\"argv\":[\"/bin/cat\",\"step1.txt\"]}\n")
+    let _ = fkb.Append("{\"argv\":[\"/bin/sh\",\"-c\",\"echo forked-branch > forked.txt\"]}\n")
+    let _ = fkb.Append("{\"final\":\"forked-stdio-ok\"}\n")
+    let forkInput = fkb.String()
+    let forkCmd = [bin, "replay", tapePath, "--from-step", "1", "--override-prompt", "write forked marker", "--stdio"]
+    if runCmd(forkCmd[..], forkInput.bytes(), outBuf[..], &mut n) != 0 {
+        eprintln("FAIL: time-travel fork (--stdio) failed: {}", outBuf[0..n].as_str())
+        return false
+    }
+    let firstCtx = firstLine(outBuf[0..n]).as_str()
+    let forkRes = lastLine(outBuf[0..n])
+    var forkWsBuf: [64]u8
+    let forkWs = fieldStr(forkRes, "workspace", forkWsBuf[..])
+    defer rmWorkspace(forkWs)
+    if !str.contains(firstCtx, "step0-oak") ||
+       !str.contains(firstCtx, "\"user\":\"write forked marker\"") ||
+       str.contains(firstCtx, "step1-data") ||
+       fieldVal(forkRes, "output").as_str() != "\"forked-stdio-ok\"" {
+        eprintln("FAIL: time-travel fork context/output mismatch:\nctx={}\nres={}", firstCtx, forkRes.as_str())
+        return false
+    }
+    let diffCmd = ["cells", "ws", "diff", forkWs]
+    if runCmd(diffCmd[..], b"", auxBuf[..], &mut n) != 0 {
+        return false
+    }
+    let forkDiff = auxBuf[0..n].as_str()
+    if !str.contains(forkDiff, "A step1.txt") || !str.contains(forkDiff, "A forked.txt") || str.contains(forkDiff, "step2.txt") {
+        eprintln("FAIL: forked workspace diff unexpected: {}", forkDiff)
+        return false
+    }
+
+    // 8. Time-travel fork with --harness /bin/cat --from-step 1 --override-prompt.
+    let forkH = [bin, "replay", tapePath, "--from-step", "1", "--override-prompt", "harness-fork-prompt", "--harness", "/bin/cat", "--json"]
+    if runCmd(forkH[..], b"", outBuf[..], &mut n) != 0 {
+        eprintln("FAIL: time-travel fork (--harness) failed: {}", outBuf[0..n].as_str())
+        return false
+    }
+    var forkHWsBuf: [64]u8
+    let forkHWs = fieldStr(outBuf[0..n], "workspace", forkHWsBuf[..])
+    defer rmWorkspace(forkHWs)
+    if fieldVal(outBuf[0..n], "output").as_str() != "\"harness-fork-prompt\"" {
+        eprintln("FAIL: harness fork output mismatch: {}", outBuf[0..n].as_str())
+        return false
+    }
+    let diffH = ["cells", "ws", "diff", forkHWs]
+    let _ = runCmd(diffH[..], b"", auxBuf[..], &mut n)
+    if !str.contains(auxBuf[0..n].as_str(), "A step1.txt") || str.contains(auxBuf[0..n].as_str(), "step2.txt") {
+        eprintln("FAIL: harness fork did not reconstruct step 0 cleanly: {}", auxBuf[0..n].as_str())
+        return false
+    }
+
+    println("PASS tape_export_offline_replay_divergence_and_time_travel_fork")
+    return true
+}
+
+func testTier2WarmKvm(tapePath: str) -> bool uses /proc:exec, /fs:rw, /net:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var n = 0usize
+    let docCmd = ["cells", "doctor", "--json"]
+    if runCmd(docCmd[..], b"", outBuf[..], &mut n) != 0 {
+        eprintln("FAIL: cells doctor failed")
+        return false
+    }
+    if fieldVal(outBuf[0..n], "max_tier").as_str() != "2" {
+        println("SKIP tier2_warm_kvm (max_tier != 2)")
+        return true
+    }
+
+    var poolSockBuf: [560]u8
+    var capSockBuf: [560]u8
+    var uaddrBuf: [600]u8
+    let poolSock = format(poolSockBuf[..], "{}/pool.sock", root) ?? ""
+    let capSock = format(capSockBuf[..], "{}/t2cap.sock", root) ?? ""
+    let uaddr = format(uaddrBuf[..], "unix:{}", capSock) ?? ""
+    let capFd = net.listen(uaddr) ?? -1i32
+    if capFd < 0 {
+        eprintln("FAIL: cannot bind capability socket for Tier-2 test")
+        return false
+    }
+    defer {
+        net.close(capFd)
+        fs.unlink(capSock)
+    }
+
+    // Start private warm KVM pool with --kuda; guaranteed shutdown via defer.
+    let poolUp = ["cells", "vm-pool", "up", "--sock", poolSock, "--slots", "2", "--prewarm", "1", "--kuda"]
+    if runCmd(poolUp[..], b"", outBuf[..], &mut n) != 0 {
+        eprintln("FAIL: cells vm-pool up failed: {}", outBuf[0..n].as_str())
+        return false
+    }
+    defer {
+        var dn = 0usize
+        let poolDown = ["cells", "vm-pool", "down", "--sock", poolSock]
+        let _ = runCmd(poolDown[..], b"", auxBuf[..], &mut dn)
+    }
+
+    // 1. Tier-2 warm KVM harness run (/bin/cat) + factotum/egress bridge flags.
+    let t2Har = [bin, "-p", "kvm-warm-hello", "--harness", "/bin/cat", "--tier=2", "--warm", "--vm-pool-sock", poolSock, "--kuda", "--factotum-sock", capSock, "--egress-sock", capSock, "--json"]
+    if runCmd(t2Har[..], b"", outBuf[..], &mut n) != 0 {
+        eprintln("FAIL: Tier-2 warm harness failed: {}", outBuf[0..n].as_str())
+        return false
+    }
+    var ws1Buf: [64]u8
+    let ws1 = fieldStr(outBuf[0..n], "workspace", ws1Buf[..])
+    defer rmWorkspace(ws1)
+    if fieldVal(outBuf[0..n], "output").as_str() != "\"kvm-warm-hello\"" {
+        eprintln("FAIL: Tier-2 warm harness output mismatch: {}", outBuf[0..n].as_str())
+        return false
+    }
+    // Verify zero leftover staged .inu_req_/.inu_adp_ files in Tier-2 workspace diff!
+    let diff1 = ["cells", "ws", "diff", ws1]
+    let _ = runCmd(diff1[..], b"", auxBuf[..], &mut n)
+    if str.contains(auxBuf[0..n].as_str(), ".inu_") {
+        eprintln("FAIL: Tier-2 harness left staged files in diff: {}", auxBuf[0..n].as_str())
+        return false
+    }
+
+    // 2. Cross-tier deterministic replay! Replay the Tier-1 tape inside a Tier-2 warm KVM microVM!
+    let t2Rep = [bin, "replay", tapePath, "--tier=2", "--warm", "--vm-pool-sock", poolSock, "--kuda", "--json"]
+    if runCmd(t2Rep[..], b"", outBuf[..], &mut n) != 0 {
+        eprintln("FAIL: cross-tier Tier-2 warm replay failed: {}", outBuf[0..n].as_str())
+        return false
+    }
+    var ws2Buf: [64]u8
+    let ws2 = fieldStr(outBuf[0..n], "workspace", ws2Buf[..])
+    defer rmWorkspace(ws2)
+    if fieldVal(outBuf[0..n], "matched").as_str() != "true" ||
+       fieldVal(outBuf[0..n], "tier").as_str() != "2" ||
+       fieldVal(outBuf[0..n], "diff_match").as_str() != "true" ||
+       fieldVal(outBuf[0..n], "steps_matched").as_str() != "3" {
+        eprintln("FAIL: cross-tier Tier-2 warm replay mismatch: {}", outBuf[0..n].as_str())
+        return false
+    }
+
+    // 3. Tier-2 warm KVM --stdio with scripted shell adapter & Kuda snippet.
+    var scriptAdpBuf: [560]u8
+    let scriptAdp = format(scriptAdpBuf[..], "{}/t2-harness.sh", root) ?? ""
+    let _ = fs.write_file(scriptAdp, b"#!/bin/sh\ncat\necho -t2script\n")
+    let _ = fs.chmod(scriptAdp, 0o700)
+    defer fs.unlink(scriptAdp)
+    let t2Scr = [bin, "-p", "script-in-kvm", "--harness", scriptAdp, "--tier=2", "--warm", "--vm-pool-sock", poolSock, "--json"]
+    if runCmd(t2Scr[..], b"", outBuf[..], &mut n) != 0 {
+        eprintln("FAIL: Tier-2 script harness failed: {}", outBuf[0..n].as_str())
+        return false
+    }
+    var ws3Buf: [64]u8
+    let ws3 = fieldStr(outBuf[0..n], "workspace", ws3Buf[..])
+    defer rmWorkspace(ws3)
+    if !str.contains(outBuf[0..n].as_str(), "script-in-kvm") || !str.contains(outBuf[0..n].as_str(), "-t2script") {
+        eprintln("FAIL: Tier-2 script harness output unexpected: {}", outBuf[0..n].as_str())
+        return false
+    }
+    let diff3 = ["cells", "ws", "diff", ws3]
+    let _ = runCmd(diff3[..], b"", auxBuf[..], &mut n)
+    if str.contains(auxBuf[0..n].as_str(), ".inu_") {
+        eprintln("FAIL: Tier-2 script harness left staged files in diff: {}", auxBuf[0..n].as_str())
+        return false
+    }
+
+    // 4. Combined live proof: Tier-2 warm KVM + --from-step 1 time-travel fork + --egress-model-sock LLM!
+    var egSockBuf: [560]u8
+    var egAddrBuf: [600]u8
+    var egLogBuf: [560]u8
+    let egSock = format(egSockBuf[..], "{}/t2-egress.sock", root) ?? ""
+    let egAddr = format(egAddrBuf[..], "unix:{}", egSock) ?? ""
+    let egLog = format(egLogBuf[..], "{}/t2-fork-egress.out", root) ?? ""
+    let egFd = net.listen(egAddr) ?? -1i32
+    if egFd < 0 {
+        eprintln("FAIL: cannot listen on Tier-2 egress socket")
+        return false
+    }
+    defer {
+        net.close(egFd)
+        fs.unlink(egSock)
+        fs.unlink(egLog)
+    }
+    let env = [pathEnv, homeEnv, stateEnv, tmpEnv, xdgEnv]
+    let t2ForkArgs = [
+        "replay", tapePath,
+        "--from-step", "1",
+        "--override-prompt", "finish from tier2 warm kvm",
+        "--tier=2", "--warm", "--vm-pool-sock", poolSock, "--kuda",
+        "--local", "gpt-4o",
+        "--egress-model-sock", egSock,
+        "--egress-url", "https://api.openai.com/v1/chat/completions",
+        "--json",
+    ]
+    let chF = proc.start(bin, t2ForkArgs[..], env[..], proj, "", egLog, egLog)
+    if chF.err != 0 {
+        eprintln("FAIL: cannot start Tier-2 warm fork+egress child")
+        return false
+    }
+    let cfdF = net.accept_timeout(egFd, 20000u32) ?? -1i32
+    if cfdF < 0 {
+        let _ = proc.kill(chF.val, 9)
+        eprintln("FAIL: Tier-2 warm fork+egress did not connect to egress.sock")
+        return false
+    }
+    let nf = readSockLine(cfdF, reqBuf[..])
+    let wireF = reqBuf[0..nf].as_str()
+    let okF = nf > 0 &&
+        str.contains(wireF, "step0-oak") &&
+        str.contains(wireF, "finish from tier2 warm kvm") &&
+        !str.contains(wireF, "step1-data") &&
+        !str.contains(wireF, "Authorization")
+    let _ = writeAllSock(cfdF, b"200\n{\"choices\":[{\"message\":{\"content\":\"{\\\"final\\\":\\\"t2-fork-egress-ok\\\"}\"},\"finish_reason\":\"stop\"}]}")
+    net.close(cfdF)
+    let (doneF, rcF) = waitProc(chF.val, 20000u64)
+    let outLenF = stdfs.ReadFileAll(egLog, outBuf[..]) ?? 0usize
+    var wsFBuf: [64]u8
+    let wsF = fieldStr(lastLine(outBuf[0..outLenF]), "workspace", wsFBuf[..])
+    defer rmWorkspace(wsF)
+    if !doneF || rcF != 0 || !okF || fieldVal(lastLine(outBuf[0..outLenF]), "output").as_str() != "\"t2-fork-egress-ok\"" {
+        eprintln("FAIL: Tier-2 warm fork+egress failed rc={} out={}", rcF, outBuf[0..outLenF].as_str())
+        return false
+    }
+
+    // 5. Security regression (HIGH #1): Tier-2 KVM guest cannot predict or symlink-hijack host staging files!
+    // Mirrors exact exploit: Turn 1 captures its own staged .inu_script_<nonce>.kd name (and workspace prefix),
+    // Turn 2 symlinks both to a host victim file, Turn 3 runs kuda -> fresh random nonce + O_EXCL keeps victim intact.
+    var victimPathBuf: [560]u8
+    let victimPath = format(victimPathBuf[..], "{}/HOST_VICTIM_SECRET.txt", root) ?? ""
+    let _ = fs.write_file(victimPath, b"UNTOUCHED_HOST_SECRET")
+    let _ = fs.chmod(victimPath, 0o600)
+    defer fs.unlink(victimPath)
+    var symFlowBuf: [4096]u8
+    var sfb = text.NewStringBuilder(symFlowBuf[..])
+    let _ = sfb.Append("{\"name\":\"oak\",\"prompt\":\"symlink check\"}\n")
+    let _ = sfb.Append("{\"kuda\":\"var raw: [4096]u8\\nlet n = fs.list(\\\".\\\", raw[..])?\\nlet _ = fs.write_file(\\\"seen.bin\\\", raw[0..n])\\nprintln(\\\"turn1-ok\\\")\"}\n")
+    let _ = sfb.Append("{\"argv\":[\"/bin/sh\",\"-c\",\"name=$(tr '\\\\0' '\\\\n' < seen.bin | grep '^\\\\.inu_script_' | head -n 1); test -n \\\"$name\\\" && ln -sf ")
+    let _ = sfb.Append(victimPath)
+    let _ = sfb.Append(" \\\"$name\\\" && echo \\\"$name\\\"\"]}\n")
+    let _ = sfb.Append("{\"kuda\":\"println(\\\"turn3-ok\\\")\"}\n")
+    let _ = sfb.Append("{\"final\":\"t2-symlink-safe\"}\n")
+    let t2SymCmd = [bin, "run", "--stdio", "--tier=2", "--warm", "--vm-pool-sock", poolSock, "--kuda"]
+    if runCmd(t2SymCmd[..], sfb.Bytes(), outBuf[..], &mut n) != 0 {
+        eprintln("FAIL: Tier-2 symlink regression test failed: {}", outBuf[0..n].as_str())
+        return false
+    }
+    var wsSymBuf: [64]u8
+    let wsSym = fieldStr(lastLine(outBuf[0..n]), "workspace", wsSymBuf[..])
+    defer rmWorkspace(wsSym)
+    if !str.contains(outBuf[0..n].as_str(), "turn3-ok") || fieldVal(lastLine(outBuf[0..n]), "output").as_str() != "\"t2-symlink-safe\"" {
+        eprintln("FAIL: Tier-2 symlink regression output unexpected: {}", outBuf[0..n].as_str())
+        return false
+    }
+    var vChkBuf: [64]u8
+    let vLen = stdfs.ReadFileAll(victimPath, vChkBuf[..]) ?? 0usize
+    if vChkBuf[0..vLen].as_str() != "UNTOUCHED_HOST_SECRET" {
+        eprintln("FAIL: host victim file was overwritten from Tier-2 guest!")
+        return false
+    }
+
+    println("PASS tier2_warm_kvm_harness_kuda_cross_tier_replay_and_egress_fork")
+    return true
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /clock:ro, /net:rw, /io/stdout:wo, /io/stderr:wo {
+    if !setup() {
+        eprintln("FAIL: setup failed (build dist/inu first)")
+        return 1
+    }
+    defer cleanupRoot()
+
+    if !testCliValidationAndSwarmEmit() {
+        return 1
+    }
+    if !testEgressMockLive() {
+        return 1
+    }
+    var tapePathBuf: [560]u8
+    var tapePath = ""
+    if !testTapeReplayAndTimeTravel(&mut tapePath, tapePathBuf[..]) {
+        return 1
+    }
+    if !testTier2WarmKvm(tapePath) {
+        return 1
+    }
+    println("ALL v0.6 LIVE INTEGRATION CHECKS PASSED")
+    return 0
+}

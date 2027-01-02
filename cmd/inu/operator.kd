@@ -37,7 +37,7 @@ func doctor() -> i32 uses /proc:exec, /io/stderr:wo, /io/stdout:wo {
     return status
 }
 
-func chat(cfg: &Config) -> i32 uses /proc:exec, /fs:rw, /net:rw, /env:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
+func chat(cfg: &Config) -> i32 uses /proc:exec, /fs:rw, /net:rw, /env:ro, /rand:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     var promptBuf: [8193]u8
     var follow: [8193]u8
     eprint("you> ")

@@ -1,0 +1,1381 @@
+pkg main
+
+import (
+    std.crypto
+    std.fs as stdfs
+    std.hex
+    std.json
+    std.text
+)
+
+const (
+    TREE_MAX_ENTRIES: usize = 2048
+    TREE_MAX_DEPTH: usize = 256
+    DIFF_MAX_ENTRIES: usize = 512
+)
+
+struct TreeEntry {
+    rel: [256]u8,
+    relLen: usize,
+}
+
+struct DiffEntry {
+    kind: u8,
+    rel: [256]u8,
+    relLen: usize,
+}
+
+struct Divergence {
+    has: bool,
+    step: u64,
+    kind: str,
+    expectedExit: i64,
+    actualExit: i64,
+    expectedSha: [64]u8,
+    expectedShaLen: usize,
+    actualSha: [64]u8,
+    actualShaLen: usize,
+    expectedText: [2048]u8,
+    expectedTextLen: usize,
+    actualText: [2048]u8,
+    actualTextLen: usize,
+}
+
+var treeEntries: [2048]TreeEntry
+var treeDirStack: [256][256]u8
+var treeDirLens: [256]usize
+var treeListBuf: [65536]u8
+var treeIoBuf: [16384]u8
+var treeFilesBuf: [131072]u8
+
+var diffEntries: [512]DiffEntry
+
+var tapeBuf: [1048576]u8
+var tapeReadBuf: [1048576]u8
+var tapeDiffBuf: [65536]u8
+var replayDiffBuf: [65536]u8
+var replayExpOut: [65537]u8
+var replayStepData: [65537]u8
+var replayReportBuf: [262144]u8
+var replayMsgData: [16384]u8
+var replayTaskStorage: [16384]u8
+var replayVerifyBuf: [1664]u8
+var replayModeBuf: [64]u8
+var replayBaseDirBuf: [512]u8
+var replayBaseDigBuf: [128]u8
+var replayExpDiffBuf: [65536]u8
+var replayExpWsDigBuf: [128]u8
+var tapeExportBaseDir: [512]u8
+var tapeExportBaseDig: [128]u8
+var tapeExportMode: [64]u8
+var tapeExportVerify: [1664]u8
+var tapeExportFinal: [65537]u8
+var tapeExportMsg: [16384]u8
+var tapeExportOut: [65537]u8
+var replayDiv: Divergence
+
+func copyInto(mut dst: []mut u8, src: []u8) -> usize {
+    var n = src.len
+    if n > dst.len {
+        n = dst.len
+    }
+    for i in 0..n {
+        dst[i] = src[i]
+    }
+    return n
+}
+
+func cmpByteSlices(a: []u8, b: []u8) -> i32 {
+    var lim = a.len
+    if b.len < lim {
+        lim = b.len
+    }
+    for i in 0..lim {
+        if a[i] < b[i] {
+            return -1
+        }
+        if a[i] > b[i] {
+            return 1
+        }
+    }
+    if a.len < b.len {
+        return -1
+    }
+    if a.len > b.len {
+        return 1
+    }
+    return 0
+}
+
+func sha256HexBytes(data: []u8, mut hexOut: []mut u8) -> str {
+    if hexOut.len < 64 {
+        return ""
+    }
+    var st = crypto.Sha256State.{  }
+    crypto.Sha256Init(&mut st)
+    crypto.Sha256Update(&mut st, data)
+    var dig = crypto.Sha256Digest.{  }
+    crypto.Sha256Final(&mut st, &mut dig)
+    let hn = hex.Encode(dig.bytes, hexOut)
+    if hn.err != 0 {
+        return ""
+    }
+    return hexOut[0..hn.val].as_str()
+}
+
+func sha256HexFile(path: str, mut hexOut: []mut u8) -> bool uses /fs:ro {
+    if hexOut.len < 64 {
+        return false
+    }
+    let fd = fs.open_ro(path) ?? -1i32
+    if fd < 0 {
+        return false
+    }
+    defer fs.close(fd)
+    var st = crypto.Sha256State.{  }
+    crypto.Sha256Init(&mut st)
+    var off = 0u64
+    while true {
+        let rn = fs.pread(fd, off, treeIoBuf[..])
+        if rn.err != 0 {
+            return false
+        }
+        if rn.val == 0 {
+            break
+        }
+        crypto.Sha256Update(&mut st, treeIoBuf[0..rn.val])
+        off += rn.val as u64
+    }
+    var dig = crypto.Sha256Digest.{  }
+    crypto.Sha256Final(&mut st, &mut dig)
+    let hn = hex.Encode(dig.bytes, hexOut)
+    return hn.err == 0 && hn.val == 64
+}
+
+func appendOctalPerm(perm: usize, mut dst: []mut u8) -> usize {
+    var tmp: [16]u8
+    var v = perm
+    var n = 0usize
+    if v == 0 {
+        tmp[0] = 48u8
+        n = 1
+    } else {
+        while v > 0 && n < tmp.len {
+            tmp[n] = (48usize + (v & 7usize)) as u8
+            v = v >> 3usize
+            n += 1
+        }
+    }
+    if n > dst.len {
+        n = dst.len
+    }
+    for i in 0..n {
+        dst[i] = tmp[n - 1 - i]
+    }
+    return n
+}
+
+func shouldSkipTreeName(name: str) -> bool {
+    return name == "." || name == ".." || name == ".git" || name == ".cells" || name == ".eusocia"
+}
+
+func safeRelPath(rel: []u8) -> bool {
+    if rel.len == 0 || rel[0] == 47u8 {
+        return false
+    }
+    var start = 0usize
+    while start < rel.len {
+        var end = start
+        while end < rel.len && rel[end] != 47u8 {
+            if rel[end] == 0u8 {
+                return false
+            }
+            end += 1
+        }
+        let seg = rel[start..end].as_str()
+        if seg == "" || seg == "." || seg == ".." {
+            return false
+        }
+        start = end + 1
+    }
+    return true
+}
+
+func joinFsPath(root: str, rel: []u8, mut dst: []mut u8) -> str {
+    var w = text.NewStringBuilder(dst)
+    if !w.Append(root) {
+        return ""
+    }
+    if rel.len > 0 {
+        if root.len > 0 && root.bytes()[root.len - 1] != 47u8 && !w.AppendByte(47u8) {
+            return ""
+        }
+        if !w.Append(rel.as_str()) {
+            return ""
+        }
+    }
+    return w.String()
+}
+
+// Compute deterministic SHA-256 TreeDigest (matching cells workspace.TreeDigest)
+// over sorted relative entries ignoring .git/.cells/.eusocia. Optionally emits
+// sorted regular file hashes as a JSON array into filesJsonOut when non-empty.
+func computeTreeDigest(root: str, mut hexOut: []mut u8, mut filesJsonOut: []mut u8, filesJsonLen: &mut usize) -> bool uses /fs:ro {
+    *filesJsonLen = 0
+    if root.len == 0 || hexOut.len < 64 || !fs.exists(root) {
+        return false
+    }
+    let rm = fs.mode(root) ?? 0usize
+    if (rm & MODE_TYPE_MASK) != MODE_DIR {
+        return false
+    }
+
+    var sp = 1usize
+    treeDirLens[0] = 0
+    var count = 0usize
+    var pathBuf: [512]u8
+    var linkBuf: [512]u8
+
+    while sp > 0 {
+        sp -= 1
+        let curLen = treeDirLens[sp]
+        var curRel: [256]u8
+        for k in 0..curLen {
+            curRel[k] = treeDirStack[sp][k]
+        }
+        let dirPath = joinFsPath(root, curRel[0..curLen], pathBuf[..])
+        if dirPath.len == 0 {
+            return false
+        }
+        let lr = fs.list(dirPath, treeListBuf[..])
+        if lr.err != 0 {
+            return false
+        }
+        var it: stdfs.DirIter
+        stdfs.DirStart(&mut it, treeListBuf[0..lr.val])
+        while true {
+            let ent = stdfs.DirNext(&mut it) ?? stdfs.DirEntry.{  }
+            if ent.name.len == 0 {
+                break
+            }
+            let name = ent.name.as_str()
+            if shouldSkipTreeName(name) {
+                continue
+            }
+            if count >= TREE_MAX_ENTRIES {
+                break
+            }
+            var rlen = 0usize
+            if curLen > 0 {
+                if curLen + 1 + ent.name.len > 256 {
+                    continue
+                }
+                for k in 0..curLen {
+                    treeEntries[count].rel[k] = curRel[k]
+                }
+                treeEntries[count].rel[curLen] = 47u8
+                for k in 0..ent.name.len {
+                    treeEntries[count].rel[curLen + 1 + k] = ent.name[k]
+                }
+                rlen = curLen + 1 + ent.name.len
+            } else {
+                if ent.name.len > 256 {
+                    continue
+                }
+                for k in 0..ent.name.len {
+                    treeEntries[count].rel[k] = ent.name[k]
+                }
+                rlen = ent.name.len
+            }
+            treeEntries[count].relLen = rlen
+            let relSlice = treeEntries[count].rel[0..rlen]
+            let full = joinFsPath(root, relSlice, pathBuf[..])
+            count += 1
+            if full.len == 0 {
+                continue
+            }
+            let lres = fs.readlink(full, linkBuf[..])
+            if lres.err == 0 {
+                continue
+            }
+            let em = fs.mode(full) ?? 0usize
+            if (em & MODE_TYPE_MASK) == MODE_DIR && sp < TREE_MAX_DEPTH {
+                for k in 0..rlen {
+                    treeDirStack[sp][k] = relSlice[k]
+                }
+                treeDirLens[sp] = rlen
+                sp += 1
+            }
+        }
+    }
+
+    // Insertion sort entries deterministically by relative path bytes.
+    for i in 1..count {
+        let key = treeEntries[i]
+        var j = i
+        while j > 0 && cmpByteSlices(treeEntries[j - 1].rel[0..treeEntries[j - 1].relLen], key.rel[0..key.relLen]) > 0 {
+            treeEntries[j] = treeEntries[j - 1]
+            j -= 1
+        }
+        treeEntries[j] = key
+    }
+
+    var st = crypto.Sha256State.{  }
+    crypto.Sha256Init(&mut st)
+    var octBuf: [16]u8
+    var fileHex: [64]u8
+    let emitFiles = filesJsonOut.len >= 4
+    var fw = json.JsonInit(filesJsonOut.len)
+    if emitFiles {
+        json.ArrBegin(&mut fw, filesJsonOut)
+    }
+    var fileCount = 0usize
+
+    for i in 0..count {
+        let rel = treeEntries[i].rel[0..treeEntries[i].relLen]
+        let full = joinFsPath(root, rel, pathBuf[..])
+        if full.len == 0 {
+            continue
+        }
+        let lres = fs.readlink(full, linkBuf[..])
+        if lres.err == 0 {
+            crypto.Sha256Update(&mut st, b"L|")
+            crypto.Sha256Update(&mut st, rel)
+            crypto.Sha256Update(&mut st, b"|")
+            crypto.Sha256Update(&mut st, linkBuf[0..lres.val])
+            crypto.Sha256Update(&mut st, b"\n")
+            continue
+        }
+        let m = fs.mode(full) ?? 0usize
+        let ftype = m & MODE_TYPE_MASK
+        let perm = m & 0o7777
+        let olen = appendOctalPerm(perm, octBuf[..])
+        if ftype == MODE_DIR {
+            crypto.Sha256Update(&mut st, b"D|")
+            crypto.Sha256Update(&mut st, rel)
+            crypto.Sha256Update(&mut st, b"|")
+            crypto.Sha256Update(&mut st, octBuf[0..olen])
+            crypto.Sha256Update(&mut st, b"\n")
+        } else if ftype == MODE_REG {
+            if !sha256HexFile(full, fileHex[..]) {
+                return false
+            }
+            crypto.Sha256Update(&mut st, b"F|")
+            crypto.Sha256Update(&mut st, rel)
+            crypto.Sha256Update(&mut st, b"|")
+            crypto.Sha256Update(&mut st, octBuf[0..olen])
+            crypto.Sha256Update(&mut st, b"|")
+            crypto.Sha256Update(&mut st, fileHex[..])
+            crypto.Sha256Update(&mut st, b"\n")
+            if emitFiles && fileCount < 256 && !fw.overflow {
+                let savePos = fw.pos
+                let saveComma = fw.need_comma
+                let saveDepth = fw.depth
+                json.ObjBegin(&mut fw, filesJsonOut)
+                field(&mut fw, filesJsonOut, "path", rel.as_str())
+                field(&mut fw, filesJsonOut, "sha256", fileHex[..].as_str())
+                json.ObjEnd(&mut fw, filesJsonOut)
+                if fw.overflow {
+                    fw.pos = savePos
+                    fw.need_comma = saveComma
+                    fw.depth = saveDepth
+                    fw.overflow = false
+                } else {
+                    fileCount += 1
+                }
+            }
+        }
+    }
+
+    if emitFiles {
+        json.ArrEnd(&mut fw, filesJsonOut)
+        let txt = json.JsonText(&fw, filesJsonOut) ?? b"[]"
+        *filesJsonLen = txt.len
+    }
+
+    var dig = crypto.Sha256Digest.{  }
+    crypto.Sha256Final(&mut st, &mut dig)
+    let hn = hex.Encode(dig.bytes, hexOut)
+    return hn.err == 0 && hn.val == 64
+}
+
+func captureWorkspaceDiff(space: str, mut diffOut: []mut u8, mut digestHexOut: []mut u8) -> (usize, str) uses /proc:exec, /fs:ro, /env:ro, /io/stderr:wo {
+    let args = ["cells", "ws", "diff", space]
+    let rc = invoke(args[..])
+    if rc != 0 {
+        return (0, "")
+    }
+    let dlen = copyInto(diffOut, response[0..responseLen])
+
+    let state = stateDir()
+    var modBuf: [768]u8
+    var stageBuf: [768]u8
+    var sb = text.NewStringBuilder(stageBuf[..])
+    var modRoot = ""
+    if sb.Append(state) && sb.Append("/") && sb.Append(space) && sb.Append("/vmstage") && fs.exists(sb.String()) {
+        modRoot = sb.String()
+    } else {
+        var ub = text.NewStringBuilder(modBuf[..])
+        if ub.Append(state) && ub.Append("/") && ub.Append(space) && ub.Append("/upper") {
+            modRoot = ub.String()
+        }
+    }
+
+    var count = 0usize
+    var pos = 0usize
+    while pos < dlen && count < DIFF_MAX_ENTRIES {
+        var end = pos
+        while end < dlen && diffOut[end] != 10u8 {
+            end += 1
+        }
+        let line = diffOut[pos..end]
+        pos = end + 1
+        if line.len >= 3 && line[1] == 32u8 && (line[0] == 65u8 || line[0] == 77u8 || line[0] == 68u8) {
+            let rel = line[2..line.len]
+            if safeRelPath(rel) && rel.len <= 256 {
+                diffEntries[count].kind = line[0]
+                diffEntries[count].relLen = copyInto(diffEntries[count].rel[..], rel)
+                count += 1
+            }
+        }
+    }
+
+    for i in 1..count {
+        let key = diffEntries[i]
+        var j = i
+        while j > 0 && cmpByteSlices(diffEntries[j - 1].rel[0..diffEntries[j - 1].relLen], key.rel[0..key.relLen]) > 0 {
+            diffEntries[j] = diffEntries[j - 1]
+            j -= 1
+        }
+        diffEntries[j] = key
+    }
+
+    var st = crypto.Sha256State.{  }
+    crypto.Sha256Init(&mut st)
+    var pathBuf: [896]u8
+    var linkBuf: [512]u8
+    var fileHex: [64]u8
+
+    for i in 0..count {
+        let k = diffEntries[i].kind
+        let rel = diffEntries[i].rel[0..diffEntries[i].relLen]
+        var kb: [1]u8
+        kb[0] = k
+        crypto.Sha256Update(&mut st, kb[..])
+        crypto.Sha256Update(&mut st, b"|")
+        crypto.Sha256Update(&mut st, rel)
+        if k == 68u8 || modRoot.len == 0 {
+            crypto.Sha256Update(&mut st, b"\n")
+            continue
+        }
+        let full = joinFsPath(modRoot, rel, pathBuf[..])
+        if full.len == 0 {
+            crypto.Sha256Update(&mut st, b"|?\n")
+            continue
+        }
+        let lr = fs.readlink(full, linkBuf[..])
+        if lr.err == 0 {
+            crypto.Sha256Update(&mut st, b"|L|")
+            crypto.Sha256Update(&mut st, linkBuf[0..lr.val])
+            crypto.Sha256Update(&mut st, b"\n")
+            continue
+        }
+        let m = fs.mode(full) ?? 0usize
+        let ftype = m & MODE_TYPE_MASK
+        if ftype == MODE_DIR {
+            crypto.Sha256Update(&mut st, b"|D\n")
+        } else if ftype == MODE_REG && sha256HexFile(full, fileHex[..]) {
+            crypto.Sha256Update(&mut st, b"|F|")
+            crypto.Sha256Update(&mut st, fileHex[..])
+            crypto.Sha256Update(&mut st, b"\n")
+        } else {
+            crypto.Sha256Update(&mut st, b"|?\n")
+        }
+    }
+
+    var dig = crypto.Sha256Digest.{  }
+    crypto.Sha256Final(&mut st, &mut dig)
+    let hn = hex.Encode(dig.bytes, digestHexOut)
+    if hn.err != 0 {
+        return (dlen, "")
+    }
+    return (dlen, digestHexOut[0..hn.val].as_str())
+}
+
+func appendRawBytes(w: &mut json.JsonBuf, mut dst: []mut u8, raw: []u8) -> bool {
+    if w.overflow || w.pos + raw.len > dst.len {
+        w.overflow = true
+        return false
+    }
+    for i in 0..raw.len {
+        dst[w.pos + i] = raw[i]
+    }
+    w.pos += raw.len
+    return true
+}
+
+func unescapeJsonStr(raw: []u8, mut dst: []mut u8) -> (bool, str) {
+    if raw.len < 2 || raw[0] != 34u8 {
+        return (false, "")
+    }
+    if raw.len == 2 && raw[1] == 34u8 {
+        return (true, "")
+    }
+    let out = json.UnescapeString(raw, dst) ?? b""
+    if out.len == 0 {
+        return (false, "")
+    }
+    return (true, out.as_str())
+}
+
+func buildTapeFromSession(space: str, mut dst: []mut u8) -> []u8 uses /env:ro, /fs:ro, /proc:exec, /io/stderr:wo {
+    if !sessionPaths(space) || !fs.exists(journal) {
+        return b""
+    }
+    let map = fs.mmap_ro(journal)
+    if map.err != 0 {
+        return b""
+    }
+    defer fs.munmap(map.val)
+    let data = map.val
+    if data.len == 0 {
+        return b""
+    }
+
+    // Line 0 is the assignment JSON object.
+    var firstEnd = 0usize
+    while firstEnd < data.len && data[firstEnd] != 10u8 {
+        firstEnd += 1
+    }
+    if firstEnd == 0 {
+        return b""
+    }
+    let assignLine = text.TrimAscii(data[0..firstEnd])
+    let t = parseTask(assignLine, replayTaskStorage[..])
+    if !validTask(&t) {
+        return b""
+    }
+
+    var modeStr = ""
+    if fs.exists(modePath) {
+        let m = stdfs.ReadTrimmed(modePath, tapeExportMode[..]) ?? b""
+        modeStr = m.as_str()
+    }
+    var verifyStr = ""
+    if fs.exists(verifyPath) {
+        let vn = stdfs.ReadFileAll(verifyPath, tapeExportVerify[..]) ?? 0usize
+        if vn > 0 {
+            verifyStr = tapeExportVerify[0..vn].as_str()
+        }
+    }
+
+    let (baseDir, savedDig) = readSavedBaseMeta(space, tapeExportBaseDir[..], tapeExportBaseDig[..])
+    var baseDigest = savedDig
+    var filesJsonLen = 0usize
+    var computedDig: [64]u8
+    if baseDir.len > 0 && fs.exists(baseDir) {
+        if computeTreeDigest(baseDir, computedDig[..], treeFilesBuf[..], &mut filesJsonLen) {
+            if baseDigest.len == 0 {
+                baseDigest = computedDig[..].as_str()
+            }
+        }
+    }
+
+    var wsDigBuf: [64]u8
+    let (diffLen, wsDigest) = captureWorkspaceDiff(space, tapeDiffBuf[..], wsDigBuf[..])
+
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    field(&mut w, dst, "format", "inu.tape/v1")
+    field(&mut w, dst, "session", space)
+    json.Key(&mut w, dst, b"assignment")
+    let _ = appendRawBytes(&mut w, dst, assignLine)
+    w.need_comma = true
+    if modeStr.len > 0 {
+        field(&mut w, dst, "mode", modeStr)
+    }
+    if verifyStr.len > 0 {
+        field(&mut w, dst, "verification", verifyStr)
+    }
+    field(&mut w, dst, "base_dir", baseDir)
+    field(&mut w, dst, "base_digest", baseDigest)
+    json.Key(&mut w, dst, b"base_files")
+    if filesJsonLen > 0 {
+        let _ = appendRawBytes(&mut w, dst, treeFilesBuf[0..filesJsonLen])
+    } else {
+        let _ = appendRawBytes(&mut w, dst, b"[]")
+    }
+    w.need_comma = true
+
+    // Pass 1: emit deterministic tool steps array.
+    json.Key(&mut w, dst, b"steps")
+    json.ArrBegin(&mut w, dst)
+    var stepIdx = 0u64
+    var pos = if firstEnd < data.len { firstEnd + 1 } else { data.len }
+    while pos < data.len {
+        var end = pos
+        while end < data.len && data[end] != 10u8 {
+            end += 1
+        }
+        let line = text.TrimAscii(data[pos..end])
+        pos = end + 1
+        if line.len == 0 {
+            continue
+        }
+        let argvSpan = value(line, "argv")
+        let kudaSpan = value(line, "kuda")
+        let exitSpan = value(line, "exit_code")
+        if exitSpan.len == 0 || (argvSpan.len == 0 && kudaSpan.len == 0) {
+            continue
+        }
+        let exitCode = text.ParseInt(exitSpan) ?? 0i64
+        let outSpan = value(line, "output")
+        let (_, outText) = unescapeJsonStr(outSpan, tapeExportOut[..])
+        var outShaBuf: [64]u8
+        let outSha = sha256HexBytes(outText.bytes(), outShaBuf[..])
+        let isVerify = value(line, "verification").as_str() == "true"
+        let isTrunc = value(line, "possibly_truncated").as_str() == "true"
+
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"index")
+        json.U64Val(&mut w, dst, stepIdx)
+        if kudaSpan.len > 0 {
+            field(&mut w, dst, "kind", "kuda")
+            json.Key(&mut w, dst, b"decision")
+            json.ObjBegin(&mut w, dst)
+            json.Key(&mut w, dst, b"kuda")
+            let _ = appendRawBytes(&mut w, dst, kudaSpan)
+            w.need_comma = true
+            json.ObjEnd(&mut w, dst)
+            json.Key(&mut w, dst, b"kuda")
+            let _ = appendRawBytes(&mut w, dst, kudaSpan)
+            w.need_comma = true
+        } else {
+            field(&mut w, dst, "kind", "argv")
+            json.Key(&mut w, dst, b"decision")
+            json.ObjBegin(&mut w, dst)
+            json.Key(&mut w, dst, b"argv")
+            let _ = appendRawBytes(&mut w, dst, argvSpan)
+            w.need_comma = true
+            json.ObjEnd(&mut w, dst)
+            json.Key(&mut w, dst, b"argv")
+            let _ = appendRawBytes(&mut w, dst, argvSpan)
+            w.need_comma = true
+        }
+        json.Key(&mut w, dst, b"exit_code")
+        json.I64Val(&mut w, dst, exitCode)
+        field(&mut w, dst, "output", outText)
+        field(&mut w, dst, "output_sha256", outSha)
+        json.Key(&mut w, dst, b"verification")
+        json.BoolVal(&mut w, dst, isVerify)
+        json.Key(&mut w, dst, b"possibly_truncated")
+        json.BoolVal(&mut w, dst, isTrunc)
+        json.ObjEnd(&mut w, dst)
+        stepIdx += 1
+    }
+    json.ArrEnd(&mut w, dst)
+
+    // Pass 2: emit interleaved messages and capture final answer.
+    json.Key(&mut w, dst, b"messages")
+    json.ArrBegin(&mut w, dst)
+    var msgStep = 0u64
+    var finalLen = 0usize
+    var hasFinal = false
+    pos = if firstEnd < data.len { firstEnd + 1 } else { data.len }
+    while pos < data.len {
+        var end = pos
+        while end < data.len && data[end] != 10u8 {
+            end += 1
+        }
+        let line = text.TrimAscii(data[pos..end])
+        pos = end + 1
+        if line.len == 0 {
+            continue
+        }
+        if value(line, "exit_code").len > 0 && (value(line, "argv").len > 0 || value(line, "kuda").len > 0) {
+            msgStep += 1
+            continue
+        }
+        let finalSpan = value(line, "final")
+        if finalSpan.len > 0 {
+            let (okF, fText) = unescapeJsonStr(finalSpan, tapeExportFinal[..])
+            if okF {
+                finalLen = fText.len
+                hasFinal = true
+            }
+            continue
+        }
+        let kinds = ["user", "ask", "proposal", "interrupted"]
+        for k in kinds {
+            let sp = value(line, k)
+            if sp.len > 0 {
+                let (okM, mText) = unescapeJsonStr(sp, tapeExportMsg[..])
+                if okM {
+                    json.ObjBegin(&mut w, dst)
+                    json.Key(&mut w, dst, b"after_step")
+                    json.U64Val(&mut w, dst, msgStep)
+                    field(&mut w, dst, "kind", k)
+                    field(&mut w, dst, "text", mText)
+                    json.ObjEnd(&mut w, dst)
+                }
+                break
+            }
+        }
+    }
+    json.ArrEnd(&mut w, dst)
+
+    if hasFinal {
+        field(&mut w, dst, "final", tapeExportFinal[0..finalLen].as_str())
+    } else {
+        field(&mut w, dst, "final", "")
+    }
+    field(&mut w, dst, "workspace_diff", tapeDiffBuf[0..diffLen].as_str())
+    field(&mut w, dst, "workspace_digest", wsDigest)
+    json.ObjEnd(&mut w, dst)
+    return json.JsonText(&w, dst) ?? b""
+}
+
+func tapeCommand(argc: usize) -> i32 uses /env:ro, /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    if argc < 4 || os.argv(2) != "export" {
+        return failUsage("use: inu tape export SESSION [-o FILE | --output FILE]")
+    }
+    let session = os.argv(3)
+    var outPath = ""
+    var i = 4usize
+    while i < argc {
+        let rawFlag = os.argv(i)
+        let (flag, eqVal, hasEq) = splitEqFlag(rawFlag)
+        if hasEq && flag == "--output" && eqVal.len > 0 && outPath.len == 0 {
+            outPath = eqVal
+            i += 1
+        } else if !hasEq && (flag == "-o" || flag == "--output") && i + 1 < argc && outPath.len == 0 {
+            outPath = os.argv(i + 1)
+            i += 2
+        } else {
+            return failUsage("use: inu tape export SESSION [-o FILE | --output FILE]")
+        }
+    }
+    if !validSpace(session) {
+        return failUsage("invalid session ID")
+    }
+    let tape = buildTapeFromSession(session, tapeBuf[..])
+    if tape.len == 0 {
+        return failUsage("session not found or unreadable")
+    }
+    if outPath.len > 0 {
+        for b in outPath.bytes() {
+            if b == 0u8 {
+                return failUsage("invalid output path")
+            }
+        }
+        let fd = fs.open_new(outPath) ?? -1i32
+        if fd < 0 {
+            return failUsage("cannot create tape output file")
+        }
+        defer fs.close(fd)
+        var written = 0usize
+        while written < tape.len {
+            let n = fs.write_fd(fd, tape[written..tape.len]) ?? 0usize
+            if n == 0 {
+                return failUsage("cannot write tape output file")
+            }
+            written += n
+        }
+        let _ = fs.write_fd(fd, b"\n")
+        return 0
+    }
+    var pos = 0usize
+    while pos < tape.len {
+        let n = fs.write_fd(1, tape[pos..tape.len]) ?? 0usize
+        if n == 0 {
+            return 125
+        }
+        pos += n
+    }
+    let _ = fs.write_fd(1, b"\n")
+    return 0
+}
+
+func decodeStepArgv(argvRaw: []u8, mut args: []mut str) -> i32 {
+    var list = json.NewArrIter(argvRaw) ?? json.ArrIter.{  }
+    if list.data.len == 0 {
+        return -1
+    }
+    var n = 0usize
+    var pos = 0usize
+    while list.pos < list.data.len {
+        let raw = list.Next() ?? b""
+        if n == args.len || raw.len < 2 || raw[0] != 34u8 {
+            return -1
+        }
+        var s = b""
+        if raw.len > 2 {
+            s = json.UnescapeString(raw, replayStepData[pos..replayStepData.len]) ?? b""
+            if s.len == 0 {
+                return -1
+            }
+        }
+        for c in s {
+            if c == 0u8 {
+                return -1
+            }
+        }
+        pos += s.len
+        if pos > 1800 {
+            return -1
+        }
+        args[n] = s.as_str()
+        n += 1
+    }
+    if n == 0 || !safePath(args[0]) {
+        return -1
+    }
+    return n as i32
+}
+
+func recordStepInJournal(isKuda: bool, scriptText: str, cmd: []str, status: i32, verifying: bool) -> bool uses /fs:rw {
+    var w = json.JsonInit(event.len)
+    json.ObjBegin(&mut w, event[..])
+    if isKuda {
+        field(&mut w, event[..], "kuda", scriptText)
+    } else {
+        json.Key(&mut w, event[..], b"argv")
+        json.ArrBegin(&mut w, event[..])
+        for arg in cmd {
+            json.StrVal(&mut w, event[..], arg.bytes())
+        }
+        json.ArrEnd(&mut w, event[..])
+    }
+    json.Key(&mut w, event[..], b"exit_code")
+    json.I64Val(&mut w, event[..], status as i64)
+    if verifying {
+        json.Key(&mut w, event[..], b"verification")
+        json.BoolVal(&mut w, event[..], true)
+    }
+    if clipped {
+        json.Key(&mut w, event[..], b"possibly_truncated")
+        json.BoolVal(&mut w, event[..], true)
+    }
+    if text.ValidUTF8(response[0..responseLen]) {
+        field(&mut w, event[..], "output", response[0..responseLen].as_str())
+    } else {
+        field(&mut w, event[..], "output", "[binary output omitted. Request a text view.]")
+    }
+    json.ObjEnd(&mut w, event[..])
+    return saveLine(json.JsonText(&w, event[..]) ?? b"")
+}
+
+func saveMessagesForStep(messagesArr: []u8, targetStep: u64) -> bool uses /fs:rw {
+    if messagesArr.len == 0 {
+        return true
+    }
+    var it = json.NewArrIter(messagesArr) ?? json.ArrIter.{  }
+    while it.pos < it.data.len {
+        let item = it.Next() ?? b""
+        if item.len == 0 {
+            break
+        }
+        let after = json.ReadU64(value(item, "after_step")) ?? 0u64
+        if after != targetStep {
+            continue
+        }
+        var kindBuf: [32]u8
+        let (okK, k) = unescapeJsonStr(value(item, "kind"), kindBuf[..])
+        let (okT, txt) = unescapeJsonStr(value(item, "text"), replayMsgData[..])
+        if okK && okT && (k == "user" || k == "ask" || k == "proposal" || k == "interrupted") {
+            if !saveMessage(k, txt) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+func setDivergence(
+    step: u64,
+    kind: str,
+    expExit: i64,
+    actExit: i64,
+    expSha: str,
+    actSha: str,
+    expText: str,
+    actText: str,
+) {
+    if replayDiv.has {
+        return
+    }
+    replayDiv.has = true
+    replayDiv.step = step
+    replayDiv.kind = kind
+    replayDiv.expectedExit = expExit
+    replayDiv.actualExit = actExit
+    replayDiv.expectedShaLen = copyInto(replayDiv.expectedSha[..], expSha.bytes())
+    replayDiv.actualShaLen = copyInto(replayDiv.actualSha[..], actSha.bytes())
+    replayDiv.expectedTextLen = copyInto(replayDiv.expectedText[..], expText.bytes())
+    replayDiv.actualTextLen = copyInto(replayDiv.actualText[..], actText.bytes())
+}
+
+func cleanupReplayWorkspace(space: str) uses /proc:exec, /io/stderr:wo {
+    if space.len == 0 {
+        return
+    }
+    let rmArgs = ["cells", "ws", "rm", space]
+    let _ = invoke(rmArgs[..])
+}
+
+func validateTapeSteps(stepsArr: []u8, tapeMode: str, limit: u64, hasLimit: bool) -> (bool, u64, str) {
+    let countOpt = json.NewArrIter(stepsArr)
+    if stepsArr.len > 0 && countOpt.err != 0 {
+        return (false, 0, "tape contains invalid steps array")
+    }
+    var it = countOpt ?? json.ArrIter.{  }
+    var total = 0u64
+    while it.pos < it.data.len {
+        let stepObj = it.Next() ?? b""
+        if stepObj.len == 0 {
+            return (false, 0, "tape contains malformed step entry")
+        }
+        let shouldCheck = !hasLimit || total < limit
+        if shouldCheck {
+            let kudaRaw = value(stepObj, "kuda")
+            let argvRaw = value(stepObj, "argv")
+            if kudaRaw.len > 0 {
+                if tapeMode == "plan" || tapeMode == "review" {
+                    return (false, 0, "tape contains disallowed kuda step in inspection mode")
+                }
+                let (okS, scriptText) = unescapeJsonStr(kudaRaw, replayStepData[..])
+                if !okS || text.TrimAscii(scriptText.bytes()).len == 0 {
+                    return (false, 0, "malformed kuda step in tape")
+                }
+                for b in scriptText.bytes() {
+                    if b == 0u8 {
+                        return (false, 0, "malformed kuda step in tape")
+                    }
+                }
+            } else {
+                var args: [24]str
+                let argcStep = decodeStepArgv(argvRaw, args[..])
+                if argcStep <= 0 {
+                    return (false, 0, "tape contains invalid argv step")
+                }
+                if (tapeMode == "plan" || tapeMode == "review") && !inspectionOnly(args[0]) {
+                    return (false, 0, "tape contains disallowed executable in inspection mode")
+                }
+            }
+        }
+        total += 1
+    }
+    return (true, total, "")
+}
+
+func replayCommand(cfg: &Config) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, /proc:exec, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    replayDiv = Divergence.{  }
+    var tapeData = b""
+    var fromSession = false
+    if validSpace(cfg.replayTarget) && sessionPaths(cfg.replayTarget) && fs.exists(journal) {
+        tapeData = buildTapeFromSession(cfg.replayTarget, tapeBuf[..])
+        fromSession = true
+    } else {
+        let mode = fs.mode(cfg.replayTarget) ?? 0usize
+        if !fs.exists(cfg.replayTarget) || (mode & MODE_TYPE_MASK) != MODE_REG {
+            return failUsage("tape file or session not found")
+        }
+        let n = stdfs.ReadFileAll(cfg.replayTarget, tapeReadBuf[..]) ?? 0usize
+        if n == 0 || n >= tapeReadBuf.len {
+            return failUsage("tape file empty or exceeds 1 MiB")
+        }
+        tapeData = text.TrimAscii(tapeReadBuf[0..n])
+    }
+    if tapeData.len == 0 {
+        return failUsage("cannot read tape")
+    }
+    var fmtBuf: [64]u8
+    let (okFmt, fmtStr) = unescapeJsonStr(value(tapeData, "format"), fmtBuf[..])
+    if !okFmt || fmtStr != "inu.tape/v1" {
+        return failUsage("unsupported or invalid tape format (expected inu.tape/v1)")
+    }
+
+    let assignSpan = value(tapeData, "assignment")
+    var t = parseTask(assignSpan, replayTaskStorage[..])
+    if !validTask(&t) {
+        return failUsage("tape contains invalid assignment")
+    }
+
+    let (_, tapeMode) = unescapeJsonStr(value(tapeData, "mode"), replayModeBuf[..])
+    let (_, tapeVerify) = unescapeJsonStr(value(tapeData, "verification"), replayVerifyBuf[..])
+    if tapeVerify.len > 1600 {
+        return failUsage("tape contains oversized verification command")
+    }
+    let (_, expBaseDig) = unescapeJsonStr(value(tapeData, "base_digest"), replayBaseDigBuf[..])
+    let (_, expDiff) = unescapeJsonStr(value(tapeData, "workspace_diff"), replayExpDiffBuf[..])
+    let (_, expWsDig) = unescapeJsonStr(value(tapeData, "workspace_digest"), replayExpWsDigBuf[..])
+    let stepsArr = value(tapeData, "steps")
+    let messagesArr = value(tapeData, "messages")
+
+    // Validate all step payloads upfront BEFORE creating any Cells workspace
+    // so malformed tapes never leave orphaned workspaces behind.
+    let (stepsValid, stepsTotal, stepErr) = validateTapeSteps(stepsArr, tapeMode, cfg.fromStep, cfg.hasFromStep)
+    if !stepsValid {
+        return failUsage(stepErr)
+    }
+    if cfg.hasFromStep && cfg.fromStep > stepsTotal {
+        return failUsage("--from-step exceeds recorded step count")
+    }
+
+    // Resolve workspace base directory safely. Never mount an arbitrary base_dir
+    // from an untrusted tape file; only trusted local session metadata or explicit --dir/cwd.
+    var baseDir = ""
+    var cwdBuf: [512]u8
+    if cfg.baseDir.len > 0 {
+        if !safePath(cfg.baseDir) || !fs.exists(cfg.baseDir) || ((fs.mode(cfg.baseDir) ?? 0usize) & MODE_TYPE_MASK) != MODE_DIR {
+            return failUsage("--dir must be an existing absolute directory")
+        }
+        baseDir = cfg.baseDir
+    } else if fromSession {
+        baseDir = readCellsMetaBase(cfg.replayTarget, replayBaseDirBuf[..])
+        if baseDir.len == 0 || !fs.exists(baseDir) {
+            baseDir = proc.cell_here(cwdBuf[..])
+        }
+    } else {
+        baseDir = proc.cell_here(cwdBuf[..])
+    }
+    if baseDir.len == 0 || baseDir.len >= 480 || baseDir == "/" {
+        return failUsage("use a project directory with a shorter path")
+    }
+
+    var actualBaseDigBuf: [64]u8
+    var dummyFiles: [16]u8
+    var dummyFilesLen = 0usize
+    var actualBaseDig = ""
+    if computeTreeDigest(baseDir, actualBaseDigBuf[..], dummyFiles[0..0], &mut dummyFilesLen) {
+        actualBaseDig = actualBaseDigBuf[..].as_str()
+    }
+    let baseMatch = expBaseDig.len == 0 || actualBaseDig == expBaseDig
+
+    var dirBuf: [512]u8
+    let dir = privateDir(dirBuf[..])
+    if dir.len == 0 || dir.len < 16 || !safePath(dir) {
+        return failUsage("cannot create a private input directory")
+    }
+    defer {
+        let _ = fs.rmdir(dir)
+    }
+
+    var exeBuf: [512]u8
+    var kudaBuf: [512]u8
+    var reqBuf: [512]u8
+    var envBuf: [64]u8
+    var nameBuf: [64]u8
+    let suffix = dir.bytes()[dir.len - 15..dir.len].as_str()
+    let space = concat(suffix, t.name, nameBuf[..])
+    activeSession = concat("", space, activeBuf[..])
+    let c = makeCell(cfg, space, dir, t.name, exeBuf[..], kudaBuf[..], reqBuf[..], envBuf[..])
+    defer {
+        fs.unlink(c.request)
+        fs.unlink(c.adapter)
+        fs.unlink(c.kudaBin)
+    }
+
+    // Validate adapter staging before workspace creation on fork mode.
+    if cfg.hasFromStep {
+        let external = cfg.backend == "--stdio" || cfg.backend == "--local"
+        if !external && !stageDriver(cfg.driver, c.adapter) {
+            return failUsage("cannot stage executable adapter")
+        }
+    }
+
+    // Create fresh isolated CoW workspace.
+    let createArgs = ["cells", "ws", "create", space, baseDir]
+    let created = invoke(createArgs[..])
+    if created != 0 {
+        eprintln("inu: cannot create Cells replay workspace {}", response[0..responseLen].as_str())
+        return created
+    }
+    if !sessionPaths(space) || !acquire() {
+        cleanupReplayWorkspace(space)
+        return failUsage("replay session is busy or unavailable")
+    }
+    defer {
+        fs.unlink(lockPath)
+    }
+    if actualBaseDig.len > 0 {
+        let _ = saveBaseMeta(baseDir, actualBaseDig)
+    }
+
+    // Probe workspace before replay (and materialize vmstage on Tier-2).
+    let probe = ["/bin/true"]
+    let probeRc = execute(&c, probe[..])
+    if probeRc != 0 {
+        eprintln("inu: replay cell probe failed: {}", response[0..responseLen].as_str())
+        cleanupReplayWorkspace(space)
+        return probeRc
+    }
+
+    // ── Time-travel fork mode (--from-step N) ────────────────────────────
+    if cfg.hasFromStep {
+        var active = *cfg
+        if active.intent.len == 0 && tapeMode.len > 0 {
+            active.intent = tapeMode
+        }
+        if active.verification.len == 0 && tapeVerify.len > 0 {
+            active.verification = tapeVerify
+        }
+        if !restorePolicy(&mut active) {
+            cleanupReplayWorkspace(space)
+            return failUsage("incompatible mode or verification policy for replay fork")
+        }
+        if cfg.overridePrompt.len > 0 && (cfg.fromStep == 0 || cfg.backend == "--harness") {
+            t.prompt = cfg.overridePrompt
+        }
+        if !saveLine(encodeTask(&t, record[..])) {
+            return failUsage("cannot save forked assignment")
+        }
+
+        // Replay steps 0..fromStep-1 offline inside the fresh CoW cell.
+        var it = json.NewArrIter(stepsArr) ?? json.ArrIter.{  }
+        var idx = 0u64
+        while idx < cfg.fromStep && it.pos < it.data.len {
+            if !saveMessagesForStep(messagesArr, idx) {
+                return 125
+            }
+            let stepObj = it.Next() ?? b""
+            if stepObj.len == 0 {
+                return failUsage("malformed step in tape")
+            }
+            let kudaRaw = value(stepObj, "kuda")
+            let argvRaw = value(stepObj, "argv")
+            let isVerify = value(stepObj, "verification").as_str() == "true"
+            var status = 125i32
+            if kudaRaw.len > 0 {
+                if tapeMode == "plan" || tapeMode == "review" {
+                    return failUsage("tape contains disallowed kuda step in inspection mode")
+                }
+                let (okS, scriptText) = unescapeJsonStr(kudaRaw, replayStepData[..])
+                if !okS || text.TrimAscii(scriptText.bytes()).len == 0 {
+                    return failUsage("malformed kuda step in tape")
+                }
+                for b in scriptText.bytes() {
+                    if b == 0u8 {
+                        return failUsage("malformed kuda step in tape")
+                    }
+                }
+                if cfg.progress {
+                    eprintln("inu: replay prefix step {} kuda", idx)
+                }
+                status = runKuda(&c, scriptText)
+                if status == 125 {
+                    return result(&t, space, status, response[0..responseLen], cfg.report)
+                }
+                var emptyCmd: [1]str
+                if !recordStepInJournal(true, scriptText, emptyCmd[0..0], status, isVerify) {
+                    return failUsage("cannot record replayed kuda step")
+                }
+            } else {
+                var args: [24]str
+                let argcStep = decodeStepArgv(argvRaw, args[..])
+                if argcStep <= 0 {
+                    return failUsage("tape contains invalid argv step")
+                }
+                if (tapeMode == "plan" || tapeMode == "review") && !inspectionOnly(args[0]) {
+                    return failUsage("tape contains disallowed executable in inspection mode")
+                }
+                if cfg.progress {
+                    eprintln("inu: replay prefix step {} {}", idx, args[0])
+                }
+                status = execute(&c, args[0..argcStep as usize])
+                if status == 125 {
+                    return result(&t, space, status, response[0..responseLen], cfg.report)
+                }
+                if !recordStepInJournal(false, "", args[0..argcStep as usize], status, isVerify) {
+                    return failUsage("cannot record replayed argv step")
+                }
+            }
+            idx += 1
+        }
+        if !saveMessagesForStep(messagesArr, cfg.fromStep) {
+            return 125
+        }
+        if cfg.overridePrompt.len > 0 && cfg.fromStep > 0 && cfg.backend != "--harness" {
+            if !saveMessage("user", cfg.overridePrompt) {
+                return failUsage("cannot save override prompt")
+            }
+        }
+        if cfg.progress {
+            eprintln("inu: forked session {} at step {}", space, cfg.fromStep)
+        }
+        if !cfg.report {
+            eprintln("inu: inspect forked changes with cells ws diff {}", space)
+        }
+        if cfg.backend != "--harness" {
+            return loopTask(&active, &t, &c)
+        }
+        let rc = drive(&c, t.prompt.bytes())
+        if rc == 0 && text.ValidUTF8(response[0..responseLen]) {
+            if !saveMessage("final", response[0..responseLen].as_str()) {
+                return failUsage("cannot save answer")
+            }
+        }
+        return result(&t, space, rc, response[0..responseLen], cfg.report)
+    }
+
+    // ── Full offline deterministic replay mode (ZERO LLM calls) ──────────
+    if !saveLine(encodeTask(&t, record[..])) {
+        return failUsage("cannot save replay assignment")
+    }
+    var it = json.NewArrIter(stepsArr) ?? json.ArrIter.{  }
+    var stepsReplayed = 0u64
+    var stepsMatched = 0u64
+    while it.pos < it.data.len {
+        let stepObj = it.Next() ?? b""
+        if stepObj.len == 0 {
+            return failUsage("malformed step in tape")
+        }
+        let kudaRaw = value(stepObj, "kuda")
+        let argvRaw = value(stepObj, "argv")
+        let expExit = text.ParseInt(value(stepObj, "exit_code")) ?? 0i64
+        let isVerify = value(stepObj, "verification").as_str() == "true"
+        let (_, expOutText) = unescapeJsonStr(value(stepObj, "output"), replayExpOut[..])
+        var expShaBuf: [64]u8
+        let (hasExpSha, expShaStr) = unescapeJsonStr(value(stepObj, "output_sha256"), expShaBuf[..])
+        var expShaCalcBuf: [64]u8
+        let expSha = if hasExpSha && expShaStr.len == 64 {
+            expShaStr
+        } else {
+            sha256HexBytes(expOutText.bytes(), expShaCalcBuf[..])
+        }
+
+        var status = 125i32
+        if kudaRaw.len > 0 {
+            if tapeMode == "plan" || tapeMode == "review" {
+                return failUsage("tape contains disallowed kuda step in inspection mode")
+            }
+            let (okS, scriptText) = unescapeJsonStr(kudaRaw, replayStepData[..])
+            if !okS || text.TrimAscii(scriptText.bytes()).len == 0 {
+                return failUsage("malformed kuda step in tape")
+            }
+            for b in scriptText.bytes() {
+                if b == 0u8 {
+                    return failUsage("malformed kuda step in tape")
+                }
+            }
+            if cfg.progress {
+                eprintln("inu: replay step {} kuda", stepsReplayed)
+            }
+            status = runKuda(&c, scriptText)
+            if status == 125 {
+                return 125
+            }
+            var emptyCmd: [1]str
+            let _ = recordStepInJournal(true, scriptText, emptyCmd[0..0], status, isVerify)
+        } else {
+            var args: [24]str
+            let argcStep = decodeStepArgv(argvRaw, args[..])
+            if argcStep <= 0 {
+                return failUsage("tape contains invalid argv step")
+            }
+            if (tapeMode == "plan" || tapeMode == "review") && !inspectionOnly(args[0]) {
+                return failUsage("tape contains disallowed executable in inspection mode")
+            }
+            if cfg.progress {
+                eprintln("inu: replay step {} {}", stepsReplayed, args[0])
+            }
+            status = execute(&c, args[0..argcStep as usize])
+            if status == 125 {
+                return 125
+            }
+            let _ = recordStepInJournal(false, "", args[0..argcStep as usize], status, isVerify)
+        }
+
+        let actOutStr = if text.ValidUTF8(response[0..responseLen]) {
+            response[0..responseLen].as_str()
+        } else {
+            "[binary output omitted. Request a text view.]"
+        }
+        var actShaBuf: [64]u8
+        let actSha = sha256HexBytes(actOutStr.bytes(), actShaBuf[..])
+        let exitOk = (status as i64) == expExit
+        let outOk = actSha == expSha && actOutStr == expOutText
+        if exitOk && outOk {
+            stepsMatched += 1
+        } else if !exitOk {
+            setDivergence(stepsReplayed, "exit_code", expExit, status as i64, expSha, actSha, expOutText, actOutStr)
+        } else {
+            setDivergence(stepsReplayed, "output", expExit, status as i64, expSha, actSha, expOutText, actOutStr)
+        }
+        stepsReplayed += 1
+    }
+
+    var actWsDigBuf: [64]u8
+    let (actDiffLen, actWsDig) = captureWorkspaceDiff(space, replayDiffBuf[..], actWsDigBuf[..])
+    let actDiffStr = replayDiffBuf[0..actDiffLen].as_str()
+    let diffMatch = if expWsDig.len > 0 {
+        actWsDig == expWsDig
+    } else {
+        actDiffStr == expDiff
+    }
+    if !diffMatch {
+        setDivergence(stepsReplayed, "workspace_diff", 0, 0, expWsDig, actWsDig, expDiff, actDiffStr)
+    } else if !baseMatch {
+        setDivergence(0, "base_digest", 0, 0, expBaseDig, actualBaseDig, expBaseDig, actualBaseDig)
+    }
+
+    let matched = baseMatch && stepsMatched == stepsTotal && diffMatch
+    if cfg.report {
+        var w = json.JsonInit(replayReportBuf.len)
+        json.ObjBegin(&mut w, replayReportBuf[..])
+        field(&mut w, replayReportBuf[..], "mode", "replay")
+        field(&mut w, replayReportBuf[..], "source", cfg.replayTarget)
+        field(&mut w, replayReportBuf[..], "workspace", space)
+        json.Key(&mut w, replayReportBuf[..], b"tier")
+        json.U64Val(&mut w, replayReportBuf[..], if cfg.tier == "2" { 2u64 } else { 1u64 })
+        json.Key(&mut w, replayReportBuf[..], b"matched")
+        json.BoolVal(&mut w, replayReportBuf[..], matched)
+        json.Key(&mut w, replayReportBuf[..], b"base_match")
+        json.BoolVal(&mut w, replayReportBuf[..], baseMatch)
+        field(&mut w, replayReportBuf[..], "expected_base_digest", expBaseDig)
+        field(&mut w, replayReportBuf[..], "actual_base_digest", actualBaseDig)
+        json.Key(&mut w, replayReportBuf[..], b"steps_total")
+        json.U64Val(&mut w, replayReportBuf[..], stepsTotal)
+        json.Key(&mut w, replayReportBuf[..], b"steps_replayed")
+        json.U64Val(&mut w, replayReportBuf[..], stepsReplayed)
+        json.Key(&mut w, replayReportBuf[..], b"steps_matched")
+        json.U64Val(&mut w, replayReportBuf[..], stepsMatched)
+        json.Key(&mut w, replayReportBuf[..], b"diff_match")
+        json.BoolVal(&mut w, replayReportBuf[..], diffMatch)
+        field(&mut w, replayReportBuf[..], "expected_workspace_digest", expWsDig)
+        field(&mut w, replayReportBuf[..], "actual_workspace_digest", actWsDig)
+        field(&mut w, replayReportBuf[..], "workspace_diff", actDiffStr)
+        json.Key(&mut w, replayReportBuf[..], b"first_divergence")
+        if replayDiv.has {
+            json.ObjBegin(&mut w, replayReportBuf[..])
+            json.Key(&mut w, replayReportBuf[..], b"step")
+            json.U64Val(&mut w, replayReportBuf[..], replayDiv.step)
+            field(&mut w, replayReportBuf[..], "kind", replayDiv.kind)
+            json.Key(&mut w, replayReportBuf[..], b"expected_exit_code")
+            json.I64Val(&mut w, replayReportBuf[..], replayDiv.expectedExit)
+            json.Key(&mut w, replayReportBuf[..], b"actual_exit_code")
+            json.I64Val(&mut w, replayReportBuf[..], replayDiv.actualExit)
+            field(&mut w, replayReportBuf[..], "expected_sha256", replayDiv.expectedSha[0..replayDiv.expectedShaLen].as_str())
+            field(&mut w, replayReportBuf[..], "actual_sha256", replayDiv.actualSha[0..replayDiv.actualShaLen].as_str())
+            field(&mut w, replayReportBuf[..], "expected", replayDiv.expectedText[0..replayDiv.expectedTextLen].as_str())
+            field(&mut w, replayReportBuf[..], "actual", replayDiv.actualText[0..replayDiv.actualTextLen].as_str())
+            json.ObjEnd(&mut w, replayReportBuf[..])
+        } else {
+            json.NullVal(&mut w, replayReportBuf[..])
+        }
+        json.ObjEnd(&mut w, replayReportBuf[..])
+        let line = json.JsonText(&w, replayReportBuf[..]) ?? b""
+        if line.len == 0 {
+            return failUsage("cannot encode replay report")
+        }
+        println("{}", line.as_str())
+    } else if matched {
+        println("replay MATCH workspace={} steps={}/{} diff_match=true base_match=true", space, stepsMatched, stepsTotal)
+    } else {
+        println("replay DIVERGED workspace={} steps={}/{} kind={} step={} diff_match={} base_match={}", space, stepsMatched, stepsTotal, replayDiv.kind, replayDiv.step, diffMatch, baseMatch)
+    }
+    if matched {
+        return 0
+    }
+    return 1
+}

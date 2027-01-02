@@ -66,6 +66,30 @@ func step(b: &mut text.StringBuilder, cfg: &Config, exe: str, t: &Task) -> bool 
     if cfg.maxArg.len > 0 && (!b.Append("\", \"--max-tool-calls\", \"") || !b.Append(cfg.maxArg)) {
         return false
     }
+    if cfg.tier == "2" && !b.Append("\", \"--tier\", \"2") {
+        return false
+    }
+    if cfg.warm && !b.Append("\", \"--warm") {
+        return false
+    }
+    if cfg.vmPoolSock.len > 0 && (!b.Append("\", \"--vm-pool-sock\", \"") || !b.Append(cfg.vmPoolSock)) {
+        return false
+    }
+    if cfg.kuda && !b.Append("\", \"--kuda") {
+        return false
+    }
+    if cfg.factotumSock.len > 0 && (!b.Append("\", \"--factotum-sock\", \"") || !b.Append(cfg.factotumSock)) {
+        return false
+    }
+    if cfg.egressSock.len > 0 && (!b.Append("\", \"--egress-sock\", \"") || !b.Append(cfg.egressSock)) {
+        return false
+    }
+    if cfg.egressModelSock.len > 0 && (!b.Append("\", \"--egress-model-sock\", \"") || !b.Append(cfg.egressModelSock)) {
+        return false
+    }
+    if cfg.egressUrl.len > 0 && (!b.Append("\", \"--egress-url\", \"") || !b.Append(cfg.egressUrl)) {
+        return false
+    }
     if !b.Append("\", \"--timeout-ms\", \"") || !b.Append(cfg.timeout) {
         return false
     }
