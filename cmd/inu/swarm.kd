@@ -48,7 +48,16 @@ func step(b: &mut text.StringBuilder, cfg: &Config, exe: str, t: &Task) -> bool 
     if !b.Append("    timeout = ") || !b.Append(cfg.workerTimeout) || !b.Append("ms\n") {
         return false
     }
-    if !(b.Append("    argv = [\"") && b.Append(exe) && b.Append("\", \"run\", \"--ticket\", \"") && b.Append(ticketBuf[0..n].as_str()) && b.Append("\", \"") && b.Append(flag) && b.Append("\", \"") && b.Append(cfg.driver)) {
+    if !(b.Append("    argv = [\"") && b.Append(exe) && b.Append("\", \"run\", \"--ticket\", \"") && b.Append(ticketBuf[0..n].as_str()) && b.Append("\", \"") && b.Append(flag)) {
+        return false
+    }
+    if cfg.driver.len > 0 && (!b.Append("\", \"") || !b.Append(cfg.driver)) {
+        return false
+    }
+    if cfg.awsRegion.len > 0 && (!b.Append("\", \"--aws-region\", \"") || !b.Append(cfg.awsRegion)) {
+        return false
+    }
+    if cfg.awsProfile.len > 0 && (!b.Append("\", \"--aws-profile\", \"") || !b.Append(cfg.awsProfile)) {
         return false
     }
     if cfg.trace && !b.Append("\", \"--trace") {

@@ -968,7 +968,7 @@ func validateTapeSteps(stepsArr: []u8, tapeMode: str, limit: u64, hasLimit: bool
     return (true, total, "")
 }
 
-func replayCommand(cfg: &Config) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, /proc:exec, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+func replayCommand(cfg: &Config) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, /proc:exec, /rand:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     replayDiv = Divergence.{  }
     var tapeData = b""
     var fromSession = false
@@ -1078,7 +1078,7 @@ func replayCommand(cfg: &Config) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs
 
     // Validate adapter staging before workspace creation on fork mode.
     if cfg.hasFromStep {
-        let external = cfg.backend == "--stdio" || cfg.backend == "--local"
+        let external = isExternalBackend(cfg.backend)
         if !external && !stageDriver(cfg.driver, c.adapter) {
             return failUsage("cannot stage executable adapter")
         }

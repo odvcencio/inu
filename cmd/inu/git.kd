@@ -1,0 +1,1346 @@
+pkg main
+
+import (
+    std.http
+    std.json
+    std.text
+)
+
+const (
+    DEFAULT_CURSOR_MODEL: str = "muse-ember-1.1-high"
+    DEFAULT_PR_DIFF_BUDGET: usize = 300000
+    MAX_PR_DIFF_BUDGET: usize = 524288
+    MAX_GIT_FILES: usize = 512
+    MAX_PATHS_FLAGS: usize = 128
+    MAX_CONTEXT_FILES: usize = 16
+)
+
+struct OneshotModelCfg {
+    backend: str,
+    model: str,
+    harness: str,
+    peer: str,
+    effort: str,
+    egressSock: str,
+    egressModelSock: str,
+    egressUrl: str,
+    awsRegion: str,
+    awsProfile: str,
+    timeoutMs: u64,
+    verbose: bool,
+    minimal: bool,
+}
+
+struct ChangeMetadata {
+    valid: bool,
+    digest: [72]u8,
+    digestLen: usize,
+    files: u64,
+    insertions: u64,
+    deletions: u64,
+    binaryFiles: u64,
+}
+
+struct OneshotStats {
+    durationMs: u64,
+    inputTokens: u64,
+    outputTokens: u64,
+    reasoningTokens: u64,
+}
+
+var gitOutBuf: [524288]u8
+var gitAuxBuf: [262144]u8
+var gitNamesBuf: [131072]u8
+var gitDiffBuf: [524288]u8
+var gitLogBuf: [131072]u8
+var gitStatBuf: [65536]u8
+var oneshotPromptBuf: [524288]u8
+var oneshotRawOutBuf: [262144]u8
+var oneshotReplyBuf: [131072]u8
+var oneshotReqBuf: [524288]u8
+var oneshotWarnBuf: [65536]u8
+var sessionCtxBuf: [65536]u8
+var sessionDiffCap: [32768]u8
+var sessionTmpStr: [8192]u8
+var gitPatBuf: [32768]u8
+var groundNumsSeen: [256][32]u8
+var groundNumsLens: [256]usize
+
+func validCursorModelSlug(s: str) -> bool {
+    if s.len == 0 || s.len > 128 {
+        return false
+    }
+    for c in s.bytes() {
+        let alnum = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+        let extra = c == 45 || c == 46 || c == 47 || c == 58 || c == 95 || c == 91 || c == 93 || c == 61 || c == 44
+        if !alnum && !extra {
+            return false
+        }
+    }
+    return true
+}
+
+func defaultCursorModel() -> str uses /env:ro {
+    let m1 = os.env("INU_CURSOR_MODEL") ?? ""
+    if m1.len > 0 && validCursorModelSlug(m1) {
+        return m1
+    }
+    let m2 = os.env("INU_MODEL") ?? ""
+    if m2.len > 0 && validCursorModelSlug(m2) {
+        return m2
+    }
+    return DEFAULT_CURSOR_MODEL
+}
+
+// Map --effort low|medium|high|xhigh onto known Cursor model effort suffixes cleanly.
+func applyEffortToCursorModel(model: str, effort: str, mut dst: []mut u8) -> str {
+    if effort.len == 0 || model.len == 0 || str.contains(model, "[") {
+        return model
+    }
+    let suffixes = ["-minimal", "-low", "-medium", "-high", "-xhigh", "-max"]
+    for sfx in suffixes {
+        if str.ends_with(model, sfx) {
+            let base = model.bytes()[0..model.len - sfx.len].as_str()
+            var b = text.NewStringBuilder(dst)
+            if b.Append(base) && b.Append("-") && b.Append(effort) {
+                return b.String()
+            }
+            return model
+        }
+    }
+    if str.starts_with(model, "muse-ember-") {
+        var b = text.NewStringBuilder(dst)
+        if b.Append(model) && b.Append("-") && b.Append(effort) {
+            return b.String()
+        }
+    }
+    return model
+}
+
+// Resolve Cursor CLI binary portably without hardcoded developer usernames.
+func resolveCursorBin(mut dst: []mut u8) -> str uses /env:ro, /fs:ro, /proc:exec {
+    let envBin = os.env("INU_CURSOR_BIN") ?? ""
+    if envBin.len > 0 && safePath(envBin) && fs.exists(envBin) {
+        return envBin
+    }
+    let home = os.env("HOME") ?? ""
+    if home.len > 0 && str.starts_with(home, "/") {
+        let cand = concat(home, "/.local/bin/agent", dst)
+        if cand.len > 0 && safePath(cand) && fs.exists(cand) {
+            return cand
+        }
+    }
+    if fs.exists("/usr/local/bin/agent") {
+        return "/usr/local/bin/agent"
+    }
+    let args = ["agent"]
+    var n = 0usize
+    let rc = proc.run("/usr/bin/which", args[..], b"", dst, &mut n, 5000) ?? -1i32
+    if rc == 0 && n > 0 && n < dst.len {
+        let p = text.TrimAscii(dst[0..n]).as_str()
+        if safePath(p) && fs.exists(p) {
+            return p
+        }
+    }
+    return ""
+}
+
+func stripMarkdownFences(raw: []u8) -> []u8 {
+    let trimmed = text.TrimAscii(raw)
+    if trimmed.len < 6 || trimmed[0] != 96u8 || trimmed[1] != 96u8 || trimmed[2] != 96u8 {
+        return trimmed
+    }
+    var start = 3usize
+    while start < trimmed.len && trimmed[start] != 10u8 {
+        start += 1
+    }
+    if start >= trimmed.len {
+        return trimmed
+    }
+    start += 1
+    var end = trimmed.len
+    while end >= start + 3 {
+        if trimmed[end - 3] == 96u8 && trimmed[end - 2] == 96u8 && trimmed[end - 1] == 96u8 {
+            return text.TrimAscii(trimmed[start..end - 3])
+        }
+        let ch = trimmed[end - 1]
+        if ch == 32u8 || ch == 10u8 || ch == 13u8 || ch == 9u8 {
+            end -= 1
+            continue
+        }
+        break
+    }
+    return trimmed
+}
+
+func findLastJsonObjectLine(raw: []u8) -> []u8 {
+    var end = raw.len
+    while end > 0 {
+        while end > 0 && (raw[end - 1] == 10u8 || raw[end - 1] == 13u8 || raw[end - 1] == 32u8 || raw[end - 1] == 9u8) {
+            end -= 1
+        }
+        if end == 0 {
+            return b""
+        }
+        var start = end
+        while start > 0 && raw[start - 1] != 10u8 {
+            start -= 1
+        }
+        let line = text.TrimAscii(raw[start..end])
+        if line.len >= 2 && line[0] == 123u8 && line[line.len - 1] == 125u8 {
+            return line
+        }
+        end = start
+    }
+    return b""
+}
+
+func parseCursorResultEnvelope(raw: []u8, mut outDst: []mut u8, stats: &mut OneshotStats) -> []u8 {
+    *stats = OneshotStats.{  }
+    let obj = findLastJsonObjectLine(raw)
+    if obj.len == 0 {
+        return b""
+    }
+    if value(obj, "type").as_str() != "\"result\"" || value(obj, "is_error").as_str() == "true" {
+        return b""
+    }
+    stats.durationMs = json.ReadU64(value(obj, "duration_ms")) ?? 0u64
+    let usage = value(obj, "usage")
+    if usage.len > 0 {
+        stats.inputTokens = json.ReadU64(value(usage, "inputTokens")) ?? 0u64
+        stats.outputTokens = json.ReadU64(value(usage, "outputTokens")) ?? 0u64
+        stats.reasoningTokens = json.ReadU64(value(usage, "reasoningTokens")) ?? 0u64
+    }
+    let (ok, resStr) = unescapeJsonStr(value(obj, "result"), outDst)
+    if !ok || resStr.len == 0 {
+        return b""
+    }
+    return outDst[0..resStr.len]
+}
+
+// Unified oneshot generator shared by `inu commit`, `inu pr`, and host LLM agent turns.
+// Supports `--cursor`, `--openrouter`, `--bedrock`, `--codex`, `--claude`, `--local`, and `--harness`.
+func generateOneshot(
+    cfg: &OneshotModelCfg,
+    systemPrompt: str,
+    userPrompt: str,
+    mut outDst: []mut u8,
+    stats: &mut OneshotStats,
+) -> []u8 uses /net:rw, /env:ro, /fs:rw, /proc:exec, /clock:ro, /rand:ro, /io/stderr:wo {
+    *stats = OneshotStats.{  }
+    let timeoutMs = if cfg.timeoutMs > 0 && cfg.timeoutMs <= 3600000 { cfg.timeoutMs as i64 } else { 180000i64 }
+
+    if cfg.backend == "--openrouter" {
+        return callOpenRouter(cfg, systemPrompt, userPrompt, outDst, stats)
+    }
+    if cfg.backend == "--bedrock" {
+        return callBedrock(cfg, systemPrompt, userPrompt, outDst, stats)
+    }
+    if cfg.backend == "--codex" {
+        return callCodexCli(cfg, systemPrompt, userPrompt, outDst, stats)
+    }
+    if cfg.backend == "--claude" {
+        return callClaudeCli(cfg, systemPrompt, userPrompt, outDst, stats)
+    }
+
+    if cfg.backend == "--harness" {
+        if !safePath(cfg.harness) || !fs.exists(cfg.harness) {
+            eprintln("inu: harness not found: {}", cfg.harness)
+            return b""
+        }
+        let m = fs.mode(cfg.harness) ?? 0usize
+        if (m & 0o111) == 0 {
+            eprintln("inu: harness is not executable: {}", cfg.harness)
+            return b""
+        }
+        var args: [1]str
+        var n = 0usize
+        let rc = proc.run(cfg.harness, args[0..0], userPrompt.bytes(), outDst, &mut n, timeoutMs) ?? -1i32
+        if rc != 0 || n == 0 || n >= outDst.len {
+            eprintln("inu: harness failed with exit {}", rc)
+            return b""
+        }
+        return text.TrimAscii(outDst[0..n])
+    }
+
+    if cfg.backend == "--cursor" {
+        var binBuf: [512]u8
+        let agentBin = resolveCursorBin(binBuf[..])
+        if agentBin.len == 0 {
+            eprintln("inu: Cursor CLI 'agent' not found (install from https://cursor.com/install or set INU_CURSOR_BIN)")
+            return b""
+        }
+        var modelBuf: [160]u8
+        let rawModel = if cfg.model.len > 0 { cfg.model } else { defaultCursorModel() }
+        let effModel = applyEffortToCursorModel(rawModel, cfg.effort, modelBuf[..])
+        if !validCursorModelSlug(effModel) {
+            eprintln("inu: invalid Cursor model slug '{}'", effModel)
+            return b""
+        }
+        // Always isolate Cursor CLI in a fresh empty 0700 workspace with --mode ask
+        // and prompt on stdin so Cursor NEVER reads or mutates the repository directly.
+        var wsBuf: [512]u8
+        let emptyWs = privateDir(wsBuf[..])
+        if emptyWs.len == 0 {
+            eprintln("inu: cannot create isolated empty workspace for Cursor CLI")
+            return b""
+        }
+        let _ = fs.chmod(emptyWs, 0o700)
+        defer {
+            let _ = fs.rmdir(emptyWs)
+        }
+        var pb = text.NewStringBuilder(oneshotPromptBuf[..])
+        if !pb.Append(systemPrompt) || !pb.Append("\n\n") || !pb.Append(userPrompt) || !pb.Append("\n") {
+            eprintln("inu: prompt exceeds maximum size")
+            return b""
+        }
+        let argv = [
+            "-C",
+            emptyWs,
+            agentBin,
+            "--print",
+            "--mode",
+            "ask",
+            "--model",
+            effModel,
+            "--output-format",
+            "json",
+            "--workspace",
+            emptyWs,
+            "--trust",
+        ]
+        var rawLen = 0usize
+        let rc = proc.run("/usr/bin/env", argv[..], pb.Bytes(), oneshotRawOutBuf[..], &mut rawLen, timeoutMs) ?? -1i32
+        if rc != 0 || rawLen == 0 {
+            eprintln("inu: Cursor CLI exited {} ({})", rc, text.TrimAscii(oneshotRawOutBuf[0..rawLen]).as_str())
+            return b""
+        }
+        let parsed = parseCursorResultEnvelope(oneshotRawOutBuf[0..rawLen], outDst, stats)
+        if parsed.len == 0 {
+            eprintln("inu: Cursor CLI returned an error or unreadable response")
+            return b""
+        }
+        if cfg.verbose {
+            eprintln("inu: cursor {} ({} ms, in={} out={} reason={})", effModel, stats.durationMs, stats.inputTokens, stats.outputTokens, stats.reasoningTokens)
+        }
+        return text.TrimAscii(parsed)
+    }
+
+    if cfg.backend == "--local" {
+        if !validModel(cfg.model) {
+            eprintln("inu: invalid local model name")
+            return b""
+        }
+        let useEgress = cfg.egressUrl.len > 0
+        let anthropic = useEgress && isAnthropicMessagesUrl(cfg.egressUrl)
+        var w = json.JsonInit(oneshotReqBuf.len)
+        json.ObjBegin(&mut w, oneshotReqBuf[..])
+        field(&mut w, oneshotReqBuf[..], "model", cfg.model)
+        if anthropic {
+            json.Key(&mut w, oneshotReqBuf[..], b"max_tokens")
+            json.U64Val(&mut w, oneshotReqBuf[..], 4096u64)
+            field(&mut w, oneshotReqBuf[..], "system", systemPrompt)
+            json.Key(&mut w, oneshotReqBuf[..], b"messages")
+            json.ArrBegin(&mut w, oneshotReqBuf[..])
+            json.ObjBegin(&mut w, oneshotReqBuf[..])
+            field(&mut w, oneshotReqBuf[..], "role", "user")
+            field(&mut w, oneshotReqBuf[..], "content", userPrompt)
+            json.ObjEnd(&mut w, oneshotReqBuf[..])
+            json.ArrEnd(&mut w, oneshotReqBuf[..])
+        } else {
+            if cfg.effort.len > 0 && cfg.effort != "auto" {
+                field(&mut w, oneshotReqBuf[..], "reasoning_effort", cfg.effort)
+            }
+            json.Key(&mut w, oneshotReqBuf[..], b"stream")
+            json.BoolVal(&mut w, oneshotReqBuf[..], false)
+            json.Key(&mut w, oneshotReqBuf[..], b"messages")
+            json.ArrBegin(&mut w, oneshotReqBuf[..])
+            json.ObjBegin(&mut w, oneshotReqBuf[..])
+            field(&mut w, oneshotReqBuf[..], "role", "system")
+            field(&mut w, oneshotReqBuf[..], "content", systemPrompt)
+            json.ObjEnd(&mut w, oneshotReqBuf[..])
+            json.ObjBegin(&mut w, oneshotReqBuf[..])
+            field(&mut w, oneshotReqBuf[..], "role", "user")
+            field(&mut w, oneshotReqBuf[..], "content", userPrompt)
+            json.ObjEnd(&mut w, oneshotReqBuf[..])
+            json.ArrEnd(&mut w, oneshotReqBuf[..])
+        }
+        json.ObjEnd(&mut w, oneshotReqBuf[..])
+        let body = json.JsonText(&w, oneshotReqBuf[..]) ?? b""
+        if body.len == 0 {
+            eprintln("inu: model request exceeds buffer limit")
+            return b""
+        }
+
+        var replyBody = b""
+        if useEgress {
+            let sock = if cfg.egressModelSock.len > 0 { cfg.egressModelSock } else { cfg.egressSock }
+            let envLine = buildEgressEnvelope(cfg.egressUrl, body, anthropic, egressWire[..])
+            if envLine.len == 0 {
+                eprintln("inu: egress request exceeds maximum wire size")
+                return b""
+            }
+            var st = 0i32
+            replyBody = egressPostUnix(sock, envLine, egressRaw[..], &mut st)
+            if st != 200 || replyBody.len == 0 {
+                return b""
+            }
+        } else {
+            var addrBuf: [32]u8
+            var addr = cfg.peer
+            if addr.len == 0 {
+                let port = os.env("INU_PORT") ?? "11434"
+                let number = json.ReadU64(port.bytes()) ?? 0u64
+                if !digitsOnly(port) || number == 0 || number > 65535 {
+                    eprintln("inu: invalid INU_PORT")
+                    return b""
+                }
+                addr = concat("127.0.0.1:", port, addrBuf[..])
+            }
+            let reply = http.Do(addr, b"POST", b"/v1/chat/completions", b"Content-Type: application/json\r\n", body, chatReply[..], timeoutMs as i32) ?? http.ClientResp.{  }
+            if reply.status != 200 {
+                eprintln("inu: local model HTTP status {}", reply.status)
+                return b""
+            }
+            replyBody = reply.body
+        }
+
+        if anthropic {
+            let stopReason = value(replyBody, "stop_reason").as_str()
+            if stopReason.len > 0 && stopReason != "\"end_turn\"" && stopReason != "\"stop_sequence\"" {
+                eprintln("inu: Anthropic reply truncated ({})", stopReason)
+                return b""
+            }
+            var blocks = json.NewArrIter(value(replyBody, "content")) ?? json.ArrIter.{  }
+            while blocks.pos < blocks.data.len {
+                let blk = blocks.Next() ?? b""
+                if value(blk, "type").as_str() == "\"text\"" {
+                    let (okT, txt) = unescapeJsonStr(value(blk, "text"), outDst)
+                    if okT && txt.len > 0 {
+                        return text.TrimAscii(outDst[0..txt.len])
+                    }
+                }
+            }
+            return b""
+        }
+
+        var choices = json.NewArrIter(value(replyBody, "choices")) ?? json.ArrIter.{  }
+        if choices.data.len == 0 {
+            return b""
+        }
+        let first = choices.Next() ?? b""
+        let reason = value(first, "finish_reason").as_str()
+        if choices.pos != choices.data.len || (reason.len > 0 && reason != "\"stop\"") {
+            eprintln("inu: model reply truncated or ambiguous")
+            return b""
+        }
+        let (okC, txt) = unescapeJsonStr(value(value(first, "message"), "content"), outDst)
+        if !okC || txt.len == 0 {
+            return b""
+        }
+        let usage = value(replyBody, "usage")
+        if usage.len > 0 {
+            stats.inputTokens = json.ReadU64(value(usage, "prompt_tokens")) ?? 0u64
+            stats.outputTokens = json.ReadU64(value(usage, "completion_tokens")) ?? 0u64
+        }
+        if cfg.verbose {
+            eprintln("inu: local {} (in={} out={})", cfg.model, stats.inputTokens, stats.outputTokens)
+        }
+        return text.TrimAscii(outDst[0..txt.len])
+    }
+
+    eprintln("inu: unsupported backend '{}'", cfg.backend)
+    return b""
+}
+
+// ── Git Subprocess & Scoped Index Helpers ────────────────────────────────────
+
+func gitRunEnv(
+    repoDir: str,
+    envPrefix: []str,
+    gitArgs: []str,
+    stdinData: []u8,
+    mut outBuf: []mut u8,
+    outLen: &mut usize,
+    timeoutMs: i64,
+) -> i32 uses /proc:exec {
+    var argv: [192]str
+    var n = 0usize
+    for e in envPrefix {
+        if n < argv.len {
+            argv[n] = e
+            n += 1
+        }
+    }
+    if n + 3 + gitArgs.len >= argv.len {
+        *outLen = 0
+        return 125
+    }
+    argv[n] = "git"; n += 1
+    argv[n] = "--no-pager"; n += 1
+    if repoDir.len > 0 {
+        argv[n] = "-C"; n += 1
+        argv[n] = repoDir; n += 1
+    }
+    for a in gitArgs {
+        argv[n] = a
+        n += 1
+    }
+    *outLen = 0
+    return proc.run("/usr/bin/env", argv[0..n], stdinData, outBuf, outLen, timeoutMs) ?? 125i32
+}
+
+func gitRun(repoDir: str, gitArgs: []str, stdinData: []u8, mut outBuf: []mut u8, outLen: &mut usize) -> i32 uses /proc:exec {
+    var noEnv: [0]str
+    return gitRunEnv(repoDir, noEnv[..], gitArgs, stdinData, outBuf, outLen, 60000)
+}
+
+func gitTrimmed(repoDir: str, gitArgs: []str, mut outBuf: []mut u8) -> (bool, str) uses /proc:exec {
+    var n = 0usize
+    let rc = gitRun(repoDir, gitArgs, b"", outBuf, &mut n)
+    if rc != 0 {
+        return (false, "")
+    }
+    return (true, text.TrimAscii(outBuf[0..n]).as_str())
+}
+
+func gitCurrentBranch(repoDir: str, mut dst: []mut u8) -> str uses /proc:exec {
+    let args = ["rev-parse", "--abbrev-ref", "HEAD"]
+    let (ok, br) = gitTrimmed(repoDir, args[..], dst)
+    if !ok || br == "HEAD" {
+        return ""
+    }
+    return br
+}
+
+func gitRevParse(repoDir: str, rev: str, mut dst: []mut u8) -> str uses /proc:exec {
+    let args = ["rev-parse", "--verify", "--quiet", rev]
+    let (ok, sha) = gitTrimmed(repoDir, args[..], dst)
+    if !ok {
+        return ""
+    }
+    return sha
+}
+
+func gitMergeBase(repoDir: str, a: str, b: str, mut dst: []mut u8) -> str uses /proc:exec {
+    let args = ["merge-base", a, b]
+    let (ok, sha) = gitTrimmed(repoDir, args[..], dst)
+    if !ok {
+        return ""
+    }
+    return sha
+}
+
+func gitWorkingTreeClean(repoDir: str) -> bool uses /proc:exec {
+    var buf: [4096]u8
+    var n = 0usize
+    let args = ["status", "--porcelain", "--untracked-files=no"]
+    let rc = gitRun(repoDir, args[..], b"", buf[..], &mut n)
+    return rc == 0 && text.TrimAscii(buf[0..n]).len == 0
+}
+
+func gitDetectDefaultBase(repoDir: str, mut dst: []mut u8) -> str uses /proc:exec {
+    var tmp: [256]u8
+    let sym = ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]
+    let (okSym, refStr) = gitTrimmed(repoDir, sym[..], tmp[..])
+    if okSym && str.starts_with(refStr, "refs/remotes/origin/") {
+        let shortName = refStr.bytes()[20..refStr.len].as_str()
+        if shortName.len > 0 {
+            let n = copyInto(dst, shortName.bytes())
+            return dst[0..n].as_str()
+        }
+    }
+    let cands = ["main", "master", "develop"]
+    for c in cands {
+        var rBuf: [64]u8
+        var shaBuf: [128]u8
+        let r1 = concat("refs/remotes/origin/", c, rBuf[..])
+        if gitRevParse(repoDir, r1, shaBuf[..]).len > 0 {
+            let n = copyInto(dst, c.bytes())
+            return dst[0..n].as_str()
+        }
+        let r2 = concat("refs/heads/", c, rBuf[..])
+        if gitRevParse(repoDir, r2, shaBuf[..]).len > 0 {
+            let n = copyInto(dst, c.bytes())
+            return dst[0..n].as_str()
+        }
+    }
+    return ""
+}
+
+func isProtectedBranch(branch: str) -> bool {
+    return branch == "main" || branch == "master"
+}
+
+func validGitRefArg(s: str) -> bool {
+    if s.len == 0 || s.len > 256 || str.starts_with(s, "-") {
+        return false
+    }
+    for c in s.bytes() {
+        if c <= 32u8 || c == 127u8 {
+            return false
+        }
+    }
+    return true
+}
+
+// Parse NUL-delimited file list (git diff -z --name-only) into string slices
+// backed by namesBuf (preserving whitespace and special characters in filenames).
+func parseNulPathList(raw: []u8, mut out: []mut str) -> usize {
+    var count = 0usize
+    var start = 0usize
+    while start < raw.len && count < out.len {
+        var end = start
+        while end < raw.len && raw[end] != 0u8 {
+            end += 1
+        }
+        if end > start {
+            out[count] = raw[start..end].as_str()
+            count += 1
+        }
+        start = end + 1
+    }
+    return count
+}
+
+func gitListStagedFiles(repoDir: str, paths: []str, mut rawBuf: []mut u8, mut out: []mut str) -> (bool, usize) uses /proc:exec {
+    var args: [160]str
+    args[0] = "--literal-pathspecs"
+    args[1] = "diff"
+    args[2] = "--cached"
+    args[3] = "--name-only"
+    args[4] = "-z"
+    var n = 5usize
+    if paths.len > 0 {
+        args[n] = "--"; n += 1
+        for p in paths {
+            if n < args.len {
+                args[n] = p; n += 1
+            }
+        }
+    }
+    var rawLen = 0usize
+    let rc = gitRun(repoDir, args[0..n], b"", rawBuf, &mut rawLen)
+    if rc != 0 {
+        return (false, 0)
+    }
+    return (true, parseNulPathList(rawBuf[0..rawLen], out))
+}
+
+func gitHasUnmergedOrConflicts(repoDir: str, diffData: []u8) -> bool uses /proc:exec {
+    var buf: [4096]u8
+    var n = 0usize
+    let unmerged = ["ls-files", "-u"]
+    if gitRun(repoDir, unmerged[..], b"", buf[..], &mut n) == 0 && text.TrimAscii(buf[0..n]).len > 0 {
+        return true
+    }
+    // Check added lines in diff for unresolved git conflict markers.
+    var pos = 0usize
+    while pos < diffData.len {
+        var end = pos
+        while end < diffData.len && diffData[end] != 10u8 {
+            end += 1
+        }
+        let line = diffData[pos..end]
+        pos = end + 1
+        if line.len >= 8 && line[0] == 43u8 {
+            var body = line[1..line.len]
+            if body.len > 0 && body[body.len - 1] == 13u8 {
+                body = body[0..body.len - 1]
+            }
+            let bs = body.as_str()
+            if str.starts_with(bs, "<<<<<<< ") || bs == "=======" || str.starts_with(bs, ">>>>>>> ") {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+func collectStagedMetadata(repoDir: str, paths: []str, indexEnv: []str) -> ChangeMetadata uses /proc:exec {
+    var meta = ChangeMetadata.{  }
+    var diffArgs: [160]str
+    diffArgs[0] = "--literal-pathspecs"
+    diffArgs[1] = "diff"
+    diffArgs[2] = "--cached"
+    diffArgs[3] = "--binary"
+    diffArgs[4] = "--no-ext-diff"
+    diffArgs[5] = "--no-color"
+    var dn = 6usize
+    if paths.len > 0 {
+        diffArgs[dn] = "--"; dn += 1
+        for p in paths {
+            if dn < diffArgs.len {
+                diffArgs[dn] = p; dn += 1
+            }
+        }
+    }
+    var rawDiffLen = 0usize
+    if gitRunEnv(repoDir, indexEnv, diffArgs[0..dn], b"", gitOutBuf[..], &mut rawDiffLen, 60000) != 0 {
+        return meta
+    }
+
+    var numArgs: [160]str
+    numArgs[0] = "--literal-pathspecs"
+    numArgs[1] = "diff"
+    numArgs[2] = "--cached"
+    numArgs[3] = "--numstat"
+    var nn = 4usize
+    if paths.len > 0 {
+        numArgs[nn] = "--"; nn += 1
+        for p in paths {
+            if nn < numArgs.len {
+                numArgs[nn] = p; nn += 1
+            }
+        }
+    }
+    var numLen = 0usize
+    if gitRunEnv(repoDir, indexEnv, numArgs[0..nn], b"", gitAuxBuf[..], &mut numLen, 60000) != 0 {
+        return meta
+    }
+
+    var pos = 0usize
+    while pos < numLen {
+        var end = pos
+        while end < numLen && gitAuxBuf[end] != 10u8 {
+            end += 1
+        }
+        let line = gitAuxBuf[pos..end]
+        pos = end + 1
+        if line.len == 0 {
+            continue
+        }
+        let (insB, rest1) = text.Cut(line, 9u8) ?? (b"", b"")
+        let (delB, rest2) = text.Cut(rest1, 9u8) ?? (b"", b"")
+        if rest2.len == 0 {
+            continue
+        }
+        meta.files += 1
+        let insS = text.TrimAscii(insB).as_str()
+        let delS = text.TrimAscii(delB).as_str()
+        if insS == "-" || delS == "-" {
+            meta.binaryFiles += 1
+        } else {
+            meta.insertions += json.ReadU64(insS.bytes()) ?? 0u64
+            meta.deletions += json.ReadU64(delS.bytes()) ?? 0u64
+        }
+    }
+    if meta.files == 0 {
+        return meta
+    }
+
+    var hexBuf: [64]u8
+    let dig = sha256HexBytes(gitOutBuf[0..rawDiffLen], hexBuf[..])
+    if dig.len != 64 {
+        return meta
+    }
+    var db = text.NewStringBuilder(meta.digest[..])
+    if !db.Append("sha256:") || !db.Append(dig) {
+        return meta
+    }
+    meta.digestLen = db.Len()
+    meta.valid = true
+    return meta
+}
+
+// Create an isolated sibling copy of the git index restricted strictly to `paths`
+// while holding git's exclusive index.lock (exact Buckley scoped-index technique).
+// Committing against this snapshot preserves partially staged hunks and leaves all
+// unrelated staged files untouched in the real index.
+func prepareScopedIndex(
+    repoDir: str,
+    paths: []str,
+    mut snapPathBuf: []mut u8,
+    mut lockPathBuf: []mut u8,
+) -> (bool, str, str) uses /proc:exec, /fs:rw, /rand:ro {
+    var relBuf: [512]u8
+    let gpArgs = ["rev-parse", "--git-path", "index"]
+    let (okIdx, idxRaw) = gitTrimmed(repoDir, gpArgs[..], relBuf[..])
+    if !okIdx || idxRaw.len == 0 {
+        return (false, "", "")
+    }
+    var idxAbsBuf: [640]u8
+    var idxPath = idxRaw
+    if !str.starts_with(idxRaw, "/") {
+        var cwdBuf: [512]u8
+        let cwd = proc.cell_here(cwdBuf[..])
+        var absRepoBuf: [640]u8
+        var baseDir = cwd
+        if repoDir.len > 0 {
+            if str.starts_with(repoDir, "/") {
+                baseDir = repoDir
+            } else {
+                baseDir = joinFsPath(cwd, repoDir.bytes(), absRepoBuf[..])
+            }
+        }
+        idxPath = joinFsPath(baseDir, idxRaw.bytes(), idxAbsBuf[..])
+    }
+    if idxPath.len == 0 || !fs.exists(idxPath) {
+        return (false, "", "")
+    }
+
+    let lockPath = concat(idxPath, ".lock", lockPathBuf)
+    if lockPath.len == 0 {
+        return (false, "", "")
+    }
+    let lfd = fs.open_excl(lockPath, 0o600) ?? -1i32
+    if lfd < 0 {
+        return (false, "", "")
+    }
+    fs.close(lfd)
+
+    var nonceBuf: [32]u8
+    let nonce = freshNonceHex(nonceBuf[..])
+    if nonce.len != 32 {
+        fs.unlink(lockPath)
+        return (false, "", "")
+    }
+    // Create sibling snapshot in same directory as index to preserve shared-index links.
+    var slash = idxPath.len
+    while slash > 0 && idxPath.bytes()[slash - 1] != 47u8 {
+        slash -= 1
+    }
+    var sb = text.NewStringBuilder(snapPathBuf)
+    if !sb.Append(idxPath.bytes()[0..slash].as_str()) || !sb.Append("inu-commit-index-") || !sb.Append(nonce) {
+        fs.unlink(lockPath)
+        return (false, "", "")
+    }
+    let snapPath = sb.String()
+
+    let idxMap = fs.mmap_ro(idxPath)
+    if idxMap.err != 0 {
+        fs.unlink(lockPath)
+        return (false, "", "")
+    }
+    let copied = writeExclusive(snapPath, idxMap.val, 0o600)
+    fs.munmap(idxMap.val)
+    if !copied {
+        fs.unlink(lockPath)
+        return (false, "", "")
+    }
+
+    var envIdxBuf: [700]u8
+    let envIdx = concat("GIT_INDEX_FILE=", snapPath, envIdxBuf[..])
+    let snapEnv = [envIdx, "GIT_LITERAL_PATHSPECS=1", "GIT_GLOB_PATHSPECS=0", "GIT_NOGLOB_PATHSPECS=0", "GIT_ICASE_PATHSPECS=0"]
+
+    // Resolve HEAD (or empty tree on unborn branch).
+    var baseBuf: [128]u8
+    var baseLen = 0usize
+    let headArgs = ["rev-parse", "--verify", "--quiet", "HEAD"]
+    var baseSha = ""
+    if gitRunEnv(repoDir, snapEnv[..], headArgs[..], b"", baseBuf[..], &mut baseLen, 15000) == 0 && baseLen > 0 {
+        baseSha = text.TrimAscii(baseBuf[0..baseLen]).as_str()
+    } else {
+        let mkArgs = ["mktree"]
+        if gitRunEnv(repoDir, snapEnv[..], mkArgs[..], b"", baseBuf[..], &mut baseLen, 15000) == 0 && baseLen > 0 {
+            baseSha = text.TrimAscii(baseBuf[0..baseLen]).as_str()
+        }
+    }
+    if baseSha.len == 0 {
+        fs.unlink(snapPath)
+        fs.unlink(lockPath)
+        return (false, "", "")
+    }
+
+    // Build NUL-delimited pathspecs: ":/\0" + ":(exclude,literal)<p>\0" for each scoped path.
+    var pb = text.NewStringBuilder(gitPatBuf[..])
+    if !pb.Append(":/") || !pb.AppendByte(0u8) {
+        fs.unlink(snapPath)
+        fs.unlink(lockPath)
+        return (false, "", "")
+    }
+    for p in paths {
+        if !pb.Append(":(exclude,literal)") || !pb.Append(p) || !pb.AppendByte(0u8) {
+            fs.unlink(snapPath)
+            fs.unlink(lockPath)
+            return (false, "", "")
+        }
+    }
+
+    let rstArgs = [
+        "-c", "core.splitIndex=false",
+        "--no-literal-pathspecs",
+        "--noglob-pathspecs",
+        "reset", "--quiet", "--no-refresh",
+        baseSha,
+        "--pathspec-from-file=-",
+        "--pathspec-file-nul",
+    ]
+    var rstOut: [4096]u8
+    var rstLen = 0usize
+    let rstRc = gitRunEnv(repoDir, snapEnv[..], rstArgs[..], pb.Bytes(), rstOut[..], &mut rstLen, 30000)
+    if rstRc != 0 {
+        fs.unlink(snapPath)
+        fs.unlink(lockPath)
+        return (false, "", "")
+    }
+    return (true, snapPath, lockPath)
+}
+
+// ── File Classification: Tests/Fixtures/Docs & Generated/Lock Files ──────────
+
+func asciiLowerInto(src: str, mut dst: []mut u8) -> str {
+    var n = src.len
+    if n > dst.len {
+        n = dst.len
+    }
+    let sb = src.bytes()
+    for i in 0..n {
+        let c = sb[i]
+        dst[i] = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+    }
+    return dst[0..n].as_str()
+}
+
+func pathHasDirSegment(lowerPath: str, seg: str) -> bool {
+    let b = lowerPath.bytes()
+    var start = 0usize
+    while start < b.len {
+        var end = start
+        while end < b.len && b[end] != 47u8 {
+            end += 1
+        }
+        if end < b.len && b[start..end].as_str() == seg {
+            return true
+        }
+        start = end + 1
+    }
+    return false
+}
+
+func pathBaseName(lowerPath: str) -> str {
+    let b = lowerPath.bytes()
+    var slash = b.len
+    while slash > 0 && b[slash - 1] != 47u8 {
+        slash -= 1
+    }
+    return b[slash..b.len].as_str()
+}
+
+func isDocFileName(stem: str) -> bool {
+    return stem == "readme" || stem == "license" || stem == "licence" || stem == "copying" ||
+        stem == "notice" || stem == "authors" || stem == "contributors" || stem == "changelog" ||
+        stem == "changes" || stem == "contributing" || stem == "code_of_conduct" || stem == "security" ||
+        stem == "agents"
+}
+
+func isTestFixtureOrDocPath(path: str) -> bool {
+    var lb: [512]u8
+    let lp = asciiLowerInto(path, lb[..])
+    if lp.len == 0 {
+        return false
+    }
+    if pathHasDirSegment(lp, "testdata") || pathHasDirSegment(lp, "fixtures") || pathHasDirSegment(lp, "fixture") ||
+       pathHasDirSegment(lp, "docs") || pathHasDirSegment(lp, "doc") || pathHasDirSegment(lp, "tests") || pathHasDirSegment(lp, "test") {
+        return true
+    }
+    let base = pathBaseName(lp)
+    if str.ends_with(base, "_test.kd") || str.ends_with(base, "_test.go") || str.ends_with(base, "_test.rs") ||
+       str.ends_with(base, "_test.py") || str.starts_with(base, "test_") ||
+       str.contains(base, ".test.") || str.contains(base, ".spec.") {
+        return true
+    }
+    if str.ends_with(base, ".md") || str.ends_with(base, ".mdx") || str.ends_with(base, ".rst") || str.ends_with(base, ".adoc") {
+        return true
+    }
+    if isDocFileName(base) {
+        return true
+    }
+    if str.ends_with(base, ".txt") && base.len > 4 {
+        let stem = base.bytes()[0..base.len - 4].as_str()
+        if isDocFileName(stem) {
+            return true
+        }
+    }
+    return false
+}
+
+func onlyTestsFixturesOrDocs(files: []str) -> bool {
+    if files.len == 0 {
+        return false
+    }
+    for f in files {
+        if !isTestFixtureOrDocPath(f) {
+            return false
+        }
+    }
+    return true
+}
+
+func isGeneratedOrLockPath(path: str) -> bool {
+    var lb: [512]u8
+    let lp = asciiLowerInto(path, lb[..])
+    let base = pathBaseName(lp)
+    return base == "kuda.lock" || base == "go.sum" || base == "cargo.lock" ||
+        base == "package-lock.json" || base == "pnpm-lock.yaml" || base == "yarn.lock" ||
+        base == "sha256sums" || base == "grammar_tables.kd" ||
+        str.ends_with(base, ".pb.go") || str.ends_with(base, ".min.js") ||
+        str.ends_with(base, ".min.css") || str.contains(base, ".generated.") ||
+        str.contains(base, "_generated.")
+}
+
+func hasMixedSourceAndGenerated(files: []str) -> bool {
+    var sawGen = false
+    var sawSrc = false
+    for f in files {
+        if isGeneratedOrLockPath(f) {
+            sawGen = true
+        } else {
+            sawSrc = true
+        }
+    }
+    return sawGen && sawSrc
+}
+
+// ── Secret Leak Check & Groundedness Checker ─────────────────────────────────
+
+func containsSecretPattern(data: []u8) -> bool {
+    let s = data.as_str()
+    if str.contains(s, "-----BEGIN ") && str.contains(s, "PRIVATE KEY-----") {
+        return true
+    }
+    if str.contains(s, "ghp_") || str.contains(s, "gho_") || str.contains(s, "github_pat_") ||
+       str.contains(s, "xoxb-") || str.contains(s, "xoxp-") || str.contains(s, "AKIA") ||
+       str.contains(s, "AIzaSy") || str.contains(s, "sk-proj-") || str.contains(s, "sk-ant-") {
+        return true
+    }
+    return false
+}
+
+func isWordByte(c: u8) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+}
+
+func asciiContainsFoldWord(haystack: []u8, needle: []u8, wholeWord: bool) -> bool {
+    if needle.len == 0 || haystack.len < needle.len {
+        return false
+    }
+    for i in 0..haystack.len - needle.len + 1 {
+        var matched = true
+        for j in 0..needle.len {
+            let hc = if haystack[i + j] >= 65 && haystack[i + j] <= 90 { haystack[i + j] + 32 } else { haystack[i + j] }
+            let nc = if needle[j] >= 65 && needle[j] <= 90 { needle[j] + 32 } else { needle[j] }
+            if hc != nc {
+                matched = false
+                break
+            }
+        }
+        if !matched {
+            continue
+        }
+        if wholeWord {
+            let leftOk = i == 0 || !isWordByte(haystack[i - 1])
+            let rightOk = i + needle.len == haystack.len || !isWordByte(haystack[i + needle.len])
+            if !leftOk || !rightOk {
+                continue
+            }
+        }
+        return true
+    }
+    return false
+}
+
+func normalizeNumberToken(tok: []u8, mut out: []mut u8) -> (usize, usize) {
+    var n = 0usize
+    var digits = 0usize
+    for c in tok {
+        if c == 44u8 {
+            continue
+        }
+        if n < out.len {
+            out[n] = c
+            n += 1
+        }
+        if c >= 48u8 && c <= 57u8 {
+            digits += 1
+        }
+    }
+    return (n, digits)
+}
+
+func sourceContainsNumber(source: []u8, wantNorm: []u8) -> bool {
+    var i = 0usize
+    var normBuf: [32]u8
+    while i < source.len {
+        if source[i] >= 48u8 && source[i] <= 57u8 {
+            let start = i
+            while i < source.len && ((source[i] >= 48u8 && source[i] <= 57u8) || source[i] == 44u8 || source[i] == 46u8) {
+                i += 1
+            }
+            var end = i
+            while end > start && (source[end - 1] == 44u8 || source[end - 1] == 46u8) {
+                end -= 1
+            }
+            let (nn, _) = normalizeNumberToken(source[start..end], normBuf[..])
+            if nn == wantNorm.len && cmpByteSlices(normBuf[0..nn], wantNorm) == 0 {
+                return true
+            }
+        } else {
+            i += 1
+        }
+    }
+    return false
+}
+
+func looksLikeFilePathSpan(span: []u8) -> bool {
+    if span.len < 3 || span.len > 200 {
+        return false
+    }
+    let s = span.as_str()
+    if str.contains(s, " ") || str.contains(s, "://") || str.starts_with(s, "-") {
+        return false
+    }
+    if str.contains(s, "/") {
+        // Ignore version strings or ratios like 3/3 or v0.7/v0.8.
+        var hasAlpha = false
+        for c in span {
+            if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) {
+                hasAlpha = true
+                break
+            }
+        }
+        return hasAlpha && !str.starts_with(s, "http") && !str.starts_with(s, "sha256:")
+    }
+    return str.ends_with(s, ".kd") || str.ends_with(s, ".go") || str.ends_with(s, ".rs") ||
+        str.ends_with(s, ".py") || str.ends_with(s, ".ts") || str.ends_with(s, ".js") ||
+        str.ends_with(s, ".toml") || str.ends_with(s, ".json") || str.ends_with(s, ".md") ||
+        str.ends_with(s, ".eus")
+}
+
+func looksLikeCommandSpan(span: []u8) -> bool {
+    if span.len < 6 || span.len > 200 {
+        return false
+    }
+    let s = span.as_str()
+    return str.starts_with(s, "kuda ") || str.starts_with(s, "go test ") || str.starts_with(s, "go build ") ||
+        str.starts_with(s, "cargo test") || str.starts_with(s, "pytest ") || str.starts_with(s, "npm test") ||
+        str.starts_with(s, "npm run ") || str.starts_with(s, "make ") || str.starts_with(s, "cells ") ||
+        str.starts_with(s, "python3 ") || str.starts_with(s, "git ")
+}
+
+// Check generated commit/PR prose against sources (diff + commits + notes + session).
+// Flags:
+//  1. Unsourced decision words ("rejected", "approved", "decided", "ruled out", etc.)
+//  2. Multi-digit numbers (>= 2 digits) absent from sourceAll
+//  3. Backtick-quoted file paths absent from sourceAll
+//  4. Backtick-quoted shell/test commands absent from sourceAll
+//  5. Secret patterns (tokens / private keys)
+// Returns (claimCount, warningBytesLen).
+func checkGroundedness(
+    generated: []u8,
+    sourceAll: []u8,
+    sourceRecord: []u8,
+    mut warnOut: []mut u8,
+) -> (usize, usize) {
+    var wb = text.NewStringBuilder(warnOut)
+    var claims = 0usize
+
+    if containsSecretPattern(generated) {
+        claims += 1
+        let _ = wb.Append("warning: generated text contains a secret or private-key pattern\n")
+    }
+
+    // 1. Decision words must appear in the record (commits + author notes).
+    let decSaid = ["rejected", "rejection", "ruled out", "approved", "approval", "decided", "agreed", "abandoned", "dismissed", "declined"]
+    let decSrc = ["reject", "reject", "rul", "approv", "approv", "decid", "agree", "abandon", "dismiss", "declin"]
+    for idx in 0..decSaid.len {
+        let said = decSaid[idx]
+        let stem = decSrc[idx]
+        if asciiContainsFoldWord(generated, said.bytes(), true) && !asciiContainsFoldWord(sourceRecord, stem.bytes(), false) {
+            claims += 1
+            let _ = wb.Append("warning: text states \"")
+            let _ = wb.Append(said)
+            let _ = wb.Append("\" but commits and notes record no such decision\n")
+        }
+    }
+
+    // 2. Multi-digit numbers in generated text must appear in sourceAll.
+    var seenCount = 0usize
+    var i = 0usize
+    var normBuf: [32]u8
+    while i < generated.len {
+        if generated[i] >= 48u8 && generated[i] <= 57u8 {
+            // Skip numbers embedded inside identifiers (e.g. sha256, u64, v07) or 0x hex literals.
+            let leftAlpha = i > 0 && ((generated[i - 1] >= 65 && generated[i - 1] <= 90) || (generated[i - 1] >= 97 && generated[i - 1] <= 122) || generated[i - 1] == 95)
+            let isHexPrefix = generated[i] == 48u8 && i + 1 < generated.len && (generated[i + 1] == 120u8 || generated[i + 1] == 88u8)
+            let start = i
+            while i < generated.len && ((generated[i] >= 48u8 && generated[i] <= 57u8) || generated[i] == 44u8 || generated[i] == 46u8) {
+                i += 1
+            }
+            var end = i
+            while end > start && (generated[end - 1] == 44u8 || generated[end - 1] == 46u8) {
+                end -= 1
+            }
+            // Skip git-style hex hashes that begin with digits and continue with hex letters (e.g. 409a8f1).
+            var hexHashTail = false
+            if end < generated.len && ((generated[end] >= 97 && generated[end] <= 102) || (generated[end] >= 65 && generated[end] <= 70)) {
+                var h = end
+                while h < generated.len && ((generated[h] >= 48 && generated[h] <= 57) || (generated[h] >= 97 && generated[h] <= 102) || (generated[h] >= 65 && generated[h] <= 70)) {
+                    h += 1
+                }
+                if h - start >= 7 {
+                    hexHashTail = true
+                }
+            }
+            if leftAlpha || isHexPrefix || hexHashTail {
+                continue
+            }
+            let (nn, digits) = normalizeNumberToken(generated[start..end], normBuf[..])
+            if digits < 2 {
+                continue
+            }
+            var dup = false
+            for k in 0..seenCount {
+                if groundNumsLens[k] == nn && cmpByteSlices(groundNumsSeen[k][0..nn], normBuf[0..nn]) == 0 {
+                    dup = true
+                    break
+                }
+            }
+            if dup {
+                continue
+            }
+            if seenCount < 256 {
+                groundNumsLens[seenCount] = copyInto(groundNumsSeen[seenCount][..], normBuf[0..nn])
+                seenCount += 1
+            }
+            if !sourceContainsNumber(sourceAll, normBuf[0..nn]) {
+                claims += 1
+                let _ = wb.Append("warning: text cites number ")
+                let _ = wb.Append(generated[start..end].as_str())
+                let _ = wb.Append(" which is not in the notes, commits or diff\n")
+            }
+        } else {
+            i += 1
+        }
+    }
+
+    // 3. Backtick-quoted file paths must appear in sourceAll.
+    var p = 0usize
+    while p < generated.len {
+        if generated[p] == 96u8 {
+            let s0 = p + 1
+            var s1 = s0
+            while s1 < generated.len && generated[s1] != 96u8 && generated[s1] != 10u8 {
+                s1 += 1
+            }
+            if s1 < generated.len && generated[s1] == 96u8 {
+                let span = generated[s0..s1]
+                if looksLikeFilePathSpan(span) && !str.contains(sourceAll.as_str(), span.as_str()) {
+                    claims += 1
+                    let _ = wb.Append("warning: text cites file path `")
+                    let _ = wb.Append(span.as_str())
+                    let _ = wb.Append("` which is not in the notes, commits or diff\n")
+                } else if looksLikeCommandSpan(span) && !str.contains(sourceAll.as_str(), span.as_str()) {
+                    claims += 1
+                    let _ = wb.Append("warning: text cites command `")
+                    let _ = wb.Append(span.as_str())
+                    let _ = wb.Append("` which is not in the notes, commits or diff\n")
+                }
+                p = s1 + 1
+                continue
+            }
+        }
+        p += 1
+    }
+
+    return (claims, wb.Len())
+}
+
+// ── Inu Session Grounding Extractor (--from-session <ws>) ────────────────────
+
+func extractSessionContext(space: str, mut dst: []mut u8) -> usize uses /env:ro, /fs:ro, /proc:exec, /io/stderr:wo {
+    if !validSpace(space) || !sessionPaths(space) || !fs.exists(journal) {
+        return 0
+    }
+    let m = fs.mmap_ro(journal)
+    if m.err != 0 {
+        return 0
+    }
+    defer fs.munmap(m.val)
+    let data = m.val
+
+    var wb = text.NewStringBuilder(dst)
+    let _ = wb.Append("## Inu Session Evidence (workspace: ")
+    let _ = wb.Append(space)
+    let _ = wb.Append(")\n\n")
+
+    // Capture cells ws diff <space>.
+    var digCap: [64]u8
+    let (dlen, dhex) = captureWorkspaceDiff(space, sessionDiffCap[..], digCap[..])
+    if dlen > 0 {
+        let _ = wb.Append("### Workspace Diff\n")
+        let _ = wb.Append(sessionDiffCap[0..dlen].as_str())
+        if sessionDiffCap[dlen - 1] != 10u8 {
+            let _ = wb.Append("\n")
+        }
+        if dhex.len > 0 {
+            let _ = wb.Append("workspace_digest: sha256:")
+            let _ = wb.Append(dhex)
+            let _ = wb.Append("\n")
+        }
+        let _ = wb.Append("\n")
+    }
+
+    // Parse journal lines: assignment, verification steps, and final answer.
+    var pos = 0usize
+    var lineNo = 0usize
+    var verifyCount = 0usize
+    while pos < data.len {
+        var end = pos
+        while end < data.len && data[end] != 10u8 {
+            end += 1
+        }
+        let line = text.TrimAscii(data[pos..end])
+        pos = end + 1
+        if line.len == 0 {
+            continue
+        }
+        if lineNo == 0 {
+            let (okP, prStr) = unescapeJsonStr(value(line, "prompt"), sessionTmpStr[..])
+            if okP && prStr.len > 0 {
+                let _ = wb.Append("Task prompt: ")
+                let _ = wb.Append(prStr)
+                let _ = wb.Append("\n\n")
+            }
+            lineNo += 1
+            continue
+        }
+        lineNo += 1
+        if value(line, "verification").as_str() == "true" {
+            if verifyCount == 0 {
+                let _ = wb.Append("### Verified Commands\n")
+            }
+            verifyCount += 1
+            let ec = text.ParseInt(value(line, "exit_code")) ?? 0i64
+            let _ = wb.Append("- exit_code=")
+            var ecBuf: [16]u8
+            let _ = wb.Append((text.FormatI64(ec, ecBuf[..]) ?? b"0").as_str())
+            let argvRaw = value(line, "argv")
+            if argvRaw.len > 0 {
+                let _ = wb.Append(" cmd=")
+                let _ = wb.Append(argvRaw.as_str())
+            }
+            let (okO, oStr) = unescapeJsonStr(value(line, "output"), sessionTmpStr[..])
+            if okO && oStr.len > 0 {
+                var take = oStr.len
+                if take > 512 {
+                    take = 512
+                }
+                let _ = wb.Append(" output=")
+                let _ = wb.Append(text.TrimAscii(oStr.bytes()[0..take]).as_str())
+            }
+            let _ = wb.Append("\n")
+            continue
+        }
+        let fSpan = value(line, "final")
+        if fSpan.len > 0 {
+            let (okF, fStr) = unescapeJsonStr(fSpan, sessionTmpStr[..])
+            if okF && fStr.len > 0 {
+                let _ = wb.Append("\nSession final summary: ")
+                let _ = wb.Append(fStr)
+                let _ = wb.Append("\n")
+            }
+        }
+    }
+    return wb.Len()
+}

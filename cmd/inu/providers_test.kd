@@ -1,0 +1,281 @@
+pkg main
+
+import (
+    std.text
+)
+
+test "AWS SigV4 golden vectors match for Bedrock model ID, session token, and ARN" {
+    // 1. Standard Bedrock cross-region model ID (colon encoded once on wire, twice in canonical URI).
+    var epBuf: [512]u8
+    let ep = buildBedrockEndpoint("", "us-east-1", "us.anthropic.claude-sonnet-4-20250514-v1:0", epBuf[..])
+    assert(ep == "https://bedrock-runtime.us-east-1.amazonaws.com/model/us.anthropic.claude-sonnet-4-20250514-v1%3A0/converse")
+
+    var canonBuf: [512]u8
+    let canon = sigv4CanonicalUri(b"/model/us.anthropic.claude-sonnet-4-20250514-v1%3A0/converse", canonBuf[..])
+    assert(canon.as_str() == "/model/us.anthropic.claude-sonnet-4-20250514-v1%253A0/converse")
+
+    var hdrBuf: [4096]u8
+    let (ok1, len1) = signAwsSigV4(
+        "POST",
+        b"/model/us.anthropic.claude-sonnet-4-20250514-v1%3A0/converse",
+        "",
+        "bedrock-runtime.us-east-1.amazonaws.com",
+        "us-east-1",
+        "bedrock",
+        "20250501T120000Z",
+        "AKIAIOSFODNN7EXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "",
+        b"{\"messages\":[]}",
+        hdrBuf[..],
+    )
+    assert(ok1 && len1 > 0)
+    let h1 = hdrBuf[0..len1].as_str()
+    assert(str.contains(h1, "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date"))
+    assert(str.contains(h1, "Signature=5b41e10c5cd0a30b07a56cb2f52050b7d46d17bb488d2c274ee77d49e016370f"))
+    assert(!str.contains(h1, "X-Amz-Security-Token:"))
+
+    // 2. With STS session token in us-west-2.
+    let (ok2, len2) = signAwsSigV4(
+        "POST",
+        b"/model/us.anthropic.claude-sonnet-4-20250514-v1%3A0/converse",
+        "",
+        "bedrock-runtime.us-west-2.amazonaws.com",
+        "us-west-2",
+        "bedrock",
+        "20250501T120000Z",
+        "AKIAIOSFODNN7EXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "FwoGZXIvYXdzEBYaDTestSessionToken",
+        b"{\"messages\":[]}",
+        hdrBuf[..],
+    )
+    assert(ok2 && len2 > 0)
+    let h2 = hdrBuf[0..len2].as_str()
+    assert(str.contains(h2, "X-Amz-Security-Token: FwoGZXIvYXdzEBYaDTestSessionToken\r\n"))
+    assert(str.contains(h2, "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token"))
+    assert(str.contains(h2, "Signature=5b83d8d5bf133ab091b56e00880a3236aa0531f6651d023dba4ff80645361c19"))
+
+    // 3. Inference profile ARN containing both ':' and '/'.
+    let arn = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4"
+    let epArn = buildBedrockEndpoint("", "us-east-1", arn, epBuf[..])
+    assert(str.contains(epArn, "/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Ainference-profile%2Fus.anthropic.claude-sonnet-4/converse"))
+    let (ok3, len3) = signAwsSigV4(
+        "POST",
+        b"/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Ainference-profile%2Fus.anthropic.claude-sonnet-4/converse",
+        "",
+        "bedrock-runtime.us-east-1.amazonaws.com",
+        "us-east-1",
+        "bedrock",
+        "20250501T120000Z",
+        "AKIAIOSFODNN7EXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "",
+        b"{\"test\":1}",
+        hdrBuf[..],
+    )
+    assert(ok3 && len3 > 0)
+    assert(str.contains(hdrBuf[0..len3].as_str(), "Signature=2cc5fe0f27b056c6798d2a5743bd61dedcabb76937accbac80c3ce44fa02fe2c"))
+
+    // UTC timestamp formatting.
+    var dBuf: [16]u8
+    assert(formatAmzDateFromUnix(1746100800i64, dBuf[..]) == "20250501T120000Z")
+    assert(formatAmzDateFromUnix(1709164800i64, dBuf[..]) == "20240229T000000Z")
+}
+
+test "AWS credentials and config INI parser handles profiles, comments, and missing keys" {
+    let credIni = b"# comment\n[default]\naws_access_key_id = AKIA_DEFAULT\naws_secret_access_key = SECRET_DEFAULT\n\n; staging profile\n[staging]\nAWS_ACCESS_KEY_ID = AKIA_STAGE\nAWS_SECRET_ACCESS_KEY = SECRET_STAGE\naws_session_token = TOK_STAGE\n"
+    var creds: AwsCreds
+    assert(loadAwsCredsFromIni(credIni, "default", &mut creds))
+    assert(creds.accessKey[0..creds.accessKeyLen].as_str() == "AKIA_DEFAULT")
+    assert(creds.secretKey[0..creds.secretKeyLen].as_str() == "SECRET_DEFAULT")
+    assert(creds.sessionTokenLen == 0)
+
+    assert(loadAwsCredsFromIni(credIni, "staging", &mut creds))
+    assert(creds.accessKey[0..creds.accessKeyLen].as_str() == "AKIA_STAGE")
+    assert(creds.secretKey[0..creds.secretKeyLen].as_str() == "SECRET_STAGE")
+    assert(creds.sessionToken[0..creds.sessionTokenLen].as_str() == "TOK_STAGE")
+
+    assert(!loadAwsCredsFromIni(credIni, "nonexistent", &mut creds))
+
+    let cfgIni = b"[default]\nregion = us-east-2\n\n[profile prod]\nregion = eu-central-1\n"
+    var regOut: [64]u8
+    let (okDef, nDef) = readIniProfileKey(cfgIni, "default", true, "region", regOut[..])
+    assert(okDef && regOut[0..nDef].as_str() == "us-east-2")
+    let (okProd, nProd) = readIniProfileKey(cfgIni, "prod", true, "region", regOut[..])
+    assert(okProd && regOut[0..nProd].as_str() == "eu-central-1")
+    let (okMiss, _) = readIniProfileKey(cfgIni, "other", true, "region", regOut[..])
+    assert(!okMiss)
+}
+
+test "provider URL, header, model, region, and backend validation fail closed" {
+    // Allow https:// and loopback http:// ONLY; reject non-loopback plaintext http://.
+    assert(validProviderBaseUrl("https://openrouter.ai/api/v1/chat/completions"))
+    assert(validProviderBaseUrl("https://bedrock-runtime.us-east-1.amazonaws.com"))
+    assert(validProviderBaseUrl("http://127.0.0.1:18080/api/v1"))
+    assert(validProviderBaseUrl("http://localhost:9000/v1"))
+    assert(!validProviderBaseUrl("http://openrouter.ai/api/v1"))
+    assert(!validProviderBaseUrl("http://10.0.0.5:8080/v1"))
+    assert(!validProviderBaseUrl("http://example.com:8080"))
+    assert(!validProviderBaseUrl("ftp://127.0.0.1:21/x"))
+    assert(!validProviderBaseUrl("https://bad host/v1"))
+
+    // Reject CR/LF/NUL in header values.
+    assert(validHeaderVal("sk-or-v1-abc123"))
+    assert(!validHeaderVal(""))
+    assert(!validHeaderVal("bad\r\nInjected: yes"))
+    assert(!validHeaderVal("bad\nline"))
+
+    // Model, region, and backend slug validators.
+    assert(validOpenRouterModel("anthropic/claude-sonnet-4:beta"))
+    assert(validOpenRouterModel("openai/gpt-5@2025"))
+    assert(!validOpenRouterModel("bad model"))
+    assert(validBedrockModel("arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4"))
+    assert(!validBedrockModel("bad$model"))
+    assert(validAwsRegion("us-east-1"))
+    assert(validAwsRegion("eu-central-1"))
+    assert(!validAwsRegion("US_EAST_1"))
+    assert(!validAwsRegion("-us-east-1"))
+    assert(normalizeBackendFlag("claude-code") == "--claude")
+    assert(normalizeBackendFlag("OPENROUTER") == "--openrouter")
+    assert(normalizeBackendFlag("bedrock") == "--bedrock")
+    assert(normalizeBackendFlag("codex") == "--codex")
+    assert(normalizeBackendFlag("unknown") == "")
+}
+
+test "OpenRouter endpoint, request reasoning effort, egress envelope, and response parser" {
+    var urlBuf: [512]u8
+    assert(buildOpenRouterEndpoint("", urlBuf[..]) == "https://openrouter.ai/api/v1/chat/completions")
+    assert(buildOpenRouterEndpoint("http://127.0.0.1:18080", urlBuf[..]) == "http://127.0.0.1:18080/api/v1/chat/completions")
+    assert(buildOpenRouterEndpoint("http://127.0.0.1:18080/api/v1/", urlBuf[..]) == "http://127.0.0.1:18080/api/v1/chat/completions")
+    assert(buildOpenRouterEndpoint("http://127.0.0.1:18080/v1/chat/completions", urlBuf[..]) == "http://127.0.0.1:18080/v1/chat/completions")
+    assert(buildOpenRouterEndpoint("http://evil.example.com/v1", urlBuf[..]) == "")
+
+    var reqBuf: [4096]u8
+    let req = buildOpenRouterRequestBody("anthropic/claude-sonnet-4", "high", "sys", "usr", reqBuf[..])
+    assert(str.contains(req.as_str(), "\"reasoning\":{\"effort\":\"high\"}"))
+    assert(str.contains(req.as_str(), "\"stream\":false"))
+
+    // Egress envelope MUST NOT carry Authorization.
+    var egBuf: [4096]u8
+    let eg = buildProviderEgressEnvelope("https://openrouter.ai/api/v1/chat/completions", "https://github.com/odvcencio/inu", "inu", req, egBuf[..])
+    assert(eg.len > 0 && eg[eg.len - 1] == 10u8)
+    assert(str.contains(eg.as_str(), "\"HTTP-Referer\":\"https://github.com/odvcencio/inu\""))
+    assert(!str.contains(eg.as_str(), "Authorization"))
+
+    var outBuf: [4096]u8
+    var stats = OneshotStats.{  }
+    let okBody = b"{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"{\\\"final\\\":\\\"ok\\\"}\"}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":25,\"completion_tokens_details\":{\"reasoning_tokens\":10}}}"
+    let (ok, ans, _) = parseOpenRouterResponse(200, okBody, outBuf[..], &mut stats)
+    assert(ok && ans.as_str() == "{\"final\":\"ok\"}")
+    assert(stats.inputTokens == 100 && stats.outputTokens == 25 && stats.reasoningTokens == 10)
+
+    // Reject truncated finish_reason:"length" and provider error objects.
+    let truncBody = b"{\"choices\":[{\"finish_reason\":\"length\",\"message\":{\"content\":\"partial\"}}]}"
+    let (okTrunc, _, _) = parseOpenRouterResponse(200, truncBody, outBuf[..], &mut stats)
+    assert(!okTrunc)
+
+    let errBody = b"{\"error\":{\"message\":\"rate limited\"}}"
+    let (okErr, _, _) = parseOpenRouterResponse(200, errBody, outBuf[..], &mut stats)
+    assert(!okErr)
+}
+
+test "Bedrock Converse builder and response parser skip reasoningContent and reject max_tokens" {
+    var reqBuf: [4096]u8
+    let body = buildBedrockConverseBody("sys prompt", "user prompt", 4096u64, reqBuf[..])
+    assert(str.contains(body.as_str(), "\"system\":[{\"text\":\"sys prompt\"}]"))
+    assert(str.contains(body.as_str(), "\"inferenceConfig\":{\"maxTokens\":4096}"))
+
+    var outBuf: [4096]u8
+    var stats = OneshotStats.{  }
+    let okResp = b"{\"stopReason\":\"end_turn\",\"output\":{\"message\":{\"role\":\"assistant\",\"content\":[{\"reasoningContent\":{\"reasoningText\":{\"text\":\"hidden\"}}},{\"text\":\"hello \"},{\"text\":\"world\"}]}},\"usage\":{\"inputTokens\":55,\"outputTokens\":12}}"
+    let (ok, ans, _) = parseBedrockConverseResponse(200, okResp, outBuf[..], &mut stats)
+    assert(ok && ans.as_str() == "hello world")
+    assert(stats.inputTokens == 55 && stats.outputTokens == 12)
+
+    let truncResp = b"{\"stopReason\":\"max_tokens\",\"output\":{\"message\":{\"role\":\"assistant\",\"content\":[{\"text\":\"cut\"}]}}}"
+    let (okT, _, _) = parseBedrockConverseResponse(200, truncResp, outBuf[..], &mut stats)
+    assert(!okT)
+}
+
+test "Codex CLI parser prefers output file, falls back to JSONL, and rejects errors" {
+    var outBuf: [4096]u8
+    var stats = OneshotStats.{  }
+    let jsonl = b"{\"type\":\"thread.started\",\"thread_id\":\"t1\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"from-jsonl\"}}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":80,\"output_tokens\":20}}\n"
+
+    let (ok1, a1, _) = parseCodexOutput(b"from-file\n", jsonl, outBuf[..], &mut stats)
+    assert(ok1 && a1.as_str() == "from-file")
+    assert(stats.inputTokens == 80 && stats.outputTokens == 20)
+
+    let (ok2, a2, _) = parseCodexOutput(b"", jsonl, outBuf[..], &mut stats)
+    assert(ok2 && a2.as_str() == "from-jsonl")
+
+    // Leading whitespace inside content[] fallback MUST NOT truncate trailing bytes!
+    let wsContentJsonl = b"{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"content\":[{\"type\":\"output_text\",\"text\":\"\\n   {\\\"action\\\":\\\"feat\\\",\\\"breaking_reason\\\":\\\"\\\"}\"}]}}\n"
+    let (okWs, aWs, _) = parseCodexOutput(b"", wsContentJsonl, outBuf[..], &mut stats)
+    assert(okWs && aWs.as_str() == "{\"action\":\"feat\",\"breaking_reason\":\"\"}")
+
+    let failedJsonl = b"{\"type\":\"turn.failed\",\"error\":{\"message\":\"sandbox denied\"}}\n"
+    let (ok3, _, _) = parseCodexOutput(b"ignored-file", failedJsonl, outBuf[..], &mut stats)
+    assert(!ok3)
+}
+
+test "Claude Code CLI parser handles single object, JSON array, JSONL, errors, and effort mapping" {
+    assert(mapClaudeEffort("low") == "low")
+    assert(mapClaudeEffort("xhigh") == "max")
+    assert(mapClaudeEffort("auto") == "")
+
+    var outBuf: [4096]u8
+    var stats = OneshotStats.{  }
+
+    let obj = b"{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"duration_ms\":910,\"result\":\"single-ok\",\"usage\":{\"input_tokens\":40,\"output_tokens\":15}}"
+    let (ok1, r1) = parseClaudeResultEnvelope(obj, outBuf[..], &mut stats)
+    assert(ok1 && r1.as_str() == "single-ok" && stats.durationMs == 910 && stats.inputTokens == 40 && stats.outputTokens == 15)
+
+    let arr = b"[{\"type\":\"system\",\"subtype\":\"init\"},{\"type\":\"result\",\"is_error\":false,\"result\":\"\\n   {\\\"action\\\":\\\"feat\\\",\\\"breaking_reason\\\":\\\"\\\"}\",\"usage\":{\"input_tokens\":12,\"output_tokens\":6}}]"
+    let (ok2, r2) = parseClaudeResultEnvelope(arr, outBuf[..], &mut stats)
+    assert(ok2 && r2.as_str() == "{\"action\":\"feat\",\"breaking_reason\":\"\"}" && stats.inputTokens == 12 && stats.outputTokens == 6)
+
+    let jsonl = b"{\"type\":\"system\"}\n{\"type\":\"result\",\"is_error\":false,\"result\":\"jsonl-ok\"}\n"
+    let (ok3, r3) = parseClaudeResultEnvelope(jsonl, outBuf[..], &mut stats)
+    assert(ok3 && r3.as_str() == "jsonl-ok")
+
+    let errObj = b"{\"type\":\"result\",\"is_error\":true,\"result\":\"auth failed\"}"
+    let (ok4, _) = parseClaudeResultEnvelope(errObj, outBuf[..], &mut stats)
+    assert(!ok4)
+}
+
+test "swarm step forwards new provider backends and AWS flags cleanly" {
+    var storage: [4096]u8
+    var b = text.NewStringBuilder(storage[..])
+    let t = Task.{ name: "oak", prompt: "check build" }
+
+    let cfg1 = Config.{
+        backend: "--bedrock",
+        driver: "us.anthropic.claude-sonnet-4-20250514-v1:0",
+        awsRegion: "us-west-2",
+        awsProfile: "work",
+        timeout: "60000",
+        workerTimeout: "0",
+        tier: "1",
+    }
+    assert(step(&mut b, &cfg1, "/usr/local/bin/inu", &t))
+    let r1 = b.String()
+    assert(str.contains(r1, "\"--bedrock\", \"us.anthropic.claude-sonnet-4-20250514-v1:0\""))
+    assert(str.contains(r1, "\"--aws-region\", \"us-west-2\""))
+    assert(str.contains(r1, "\"--aws-profile\", \"work\""))
+
+    // Empty driver (e.g. bare --codex) must NOT emit an empty string argument.
+    b = text.NewStringBuilder(storage[..])
+    let cfg2 = Config.{
+        backend: "--codex",
+        driver: "",
+        timeout: "60000",
+        workerTimeout: "0",
+        tier: "1",
+    }
+    assert(step(&mut b, &cfg2, "/usr/local/bin/inu", &t))
+    let r2 = b.String()
+    assert(str.contains(r2, "\"--codex\", \"--timeout-ms\""))
+    assert(!str.contains(r2, "\"\""))
+}

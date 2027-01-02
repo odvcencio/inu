@@ -1,0 +1,904 @@
+pkg main
+
+import (
+    std.crypto
+    std.fs as stdfs
+    std.hex
+    std.json
+    std.text
+    std.url
+)
+
+var httpReqBuf: [262144]u8
+var httpRespBuf: [65536]u8
+var egressLineBuf: [262144]u8
+var provLogBuf: [262144]u8
+
+// ── Pure-Kuda Mock `codex` and `claude` CLI Roles ────────────────────────────
+
+func dirIsEmpty(dirPath: str) -> bool uses /fs:ro {
+    var raw: [16384]u8
+    let got = fs.list(dirPath, raw[..])
+    if got.err != 0 {
+        return false
+    }
+    var it: stdfs.DirIter
+    stdfs.DirStart(&mut it, raw[0..got.val])
+    while true {
+        let ent = stdfs.DirNext(&mut it) ?? stdfs.DirEntry.{  }
+        if ent.name.len == 0 {
+            break
+        }
+        let name = ent.name.as_str()
+        if name != "." && name != ".." {
+            return false
+        }
+    }
+    return true
+}
+
+func maybeRunProviderCliMock(argc: usize) -> (bool, i32) uses /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /fs:rw, /env:ro, /proc:exec {
+    let role = baseName(os.argv(0))
+    let testRoot = os.env("INU_TEST_ROOT") ?? ""
+
+    if role == "codex" {
+        let promptLen = readStdinAll(stdinBuf[..])
+        let prompt = stdinBuf[0..promptLen].as_str()
+        var cwdBuf: [512]u8
+        let cwd = proc.cell_here(cwdBuf[..])
+        var cdArg = ""
+        var outFile = ""
+        var sandbox = ""
+        var color = ""
+        var model = ""
+        var cfgArg = ""
+        var sawExec = false
+        var sawSkipGit = false
+        var sawJson = false
+        var sawDash = false
+
+        for i in 1..argc {
+            let a = os.argv(i)
+            if a == "exec" { sawExec = true }
+            if a == "--skip-git-repo-check" { sawSkipGit = true }
+            if a == "--json" { sawJson = true }
+            if a == "-" { sawDash = true }
+            if a == "--sandbox" && i + 1 < argc { sandbox = os.argv(i + 1) }
+            if a == "--cd" && i + 1 < argc { cdArg = os.argv(i + 1) }
+            if a == "--color" && i + 1 < argc { color = os.argv(i + 1) }
+            if a == "--output-last-message" && i + 1 < argc { outFile = os.argv(i + 1) }
+            if a == "-m" && i + 1 < argc { model = os.argv(i + 1) }
+            if a == "-c" && i + 1 < argc { cfgArg = os.argv(i + 1) }
+        }
+
+        if !sawExec || !sawSkipGit || !sawJson || !sawDash || sandbox != "read-only" || color != "never" {
+            eprintln("mock codex: missing required isolation flags")
+            return (true, 91)
+        }
+        if cdArg.len == 0 || cdArg != cwd || !dirIsEmpty(cwd) {
+            eprintln("mock codex: --cd/cwd not an isolated empty workspace")
+            return (true, 92)
+        }
+        let wsMode = (fs.mode(cwd) ?? 0usize) & 0o777
+        let outMode = (fs.mode(outFile) ?? 0usize) & 0o777
+        if wsMode != 0o700 || outFile.len == 0 || outMode != 0o600 {
+            eprintln("mock codex: bad permissions ws={:o} out={:o}", wsMode, outMode)
+            return (true, 93)
+        }
+        if promptLen == 0 {
+            eprintln("mock codex: empty stdin prompt")
+            return (true, 94)
+        }
+
+        // Record observed paths & args so host test verifies cleanup and repo isolation.
+        if testRoot.len > 0 {
+            var lpBuf: [640]u8
+            let lp = format(lpBuf[..], "{}/codex.log", testRoot) ?? ""
+            var recBuf: [2048]u8
+            let rec = format(recBuf[..], "CWD={}\nOUT={}\nMODEL={}\nCFG={}\n", cwd, outFile, model, cfgArg) ?? ""
+            if lp.len > 0 && rec.len > 0 {
+                let _ = writeFile(lp, rec.bytes())
+            }
+        }
+
+        // Decide reply based on prompt context (PR, Commit, or Agent Loop).
+        var reply = ""
+        if str.contains(prompt, "PR Range:") {
+            reply = "{\"title\":\"Add codex PR feature\",\"body\":\"## Summary\\nUpdates `src/app.kd` on `feat/pr-test`.\\n\"}"
+        } else if str.contains(prompt, "Staged Files") {
+            reply = "{\"action\":\"feat\",\"scope\":\"codex\",\"subject\":\"update demo via codex\",\"body\":[\"update `demo.kd` cleanly\"],\"breaking\":false,\"breaking_reason\":\"\"}"
+        } else if str.contains(prompt, "\"steps\":[]") {
+            reply = "{\"argv\":[\"/bin/cat\",\"demo.kd\"]}"
+        } else {
+            reply = "{\"final\":\"codex-cell-ok\"}"
+        }
+
+        let _ = writeFile(outFile, reply.bytes())
+        println("{\"type\":\"thread.started\",\"thread_id\":\"th-codex-1\"}")
+        println("{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"fallback-unused\"}}")
+        println("{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":77,\"output_tokens\":19}}")
+        return (true, 0)
+    }
+
+    if role == "claude" {
+        let promptLen = readStdinAll(stdinBuf[..])
+        let prompt = stdinBuf[0..promptLen].as_str()
+        var cwdBuf: [512]u8
+        let cwd = proc.cell_here(cwdBuf[..])
+        var sawP = false
+        var sawNoPersist = false
+        var sawStrictMcp = false
+        var outFmt = ""
+        var permMode = ""
+        var toolsVal = "MISSING"
+        var settingVal = "MISSING"
+        var sysPrompt = ""
+        var model = ""
+        var effort = ""
+
+        for i in 1..argc {
+            let a = os.argv(i)
+            if a == "-p" { sawP = true }
+            if a == "--no-session-persistence" { sawNoPersist = true }
+            if a == "--strict-mcp-config" { sawStrictMcp = true }
+            if a == "--output-format" && i + 1 < argc { outFmt = os.argv(i + 1) }
+            if a == "--permission-mode" && i + 1 < argc { permMode = os.argv(i + 1) }
+            if a == "--tools" && i + 1 < argc { toolsVal = os.argv(i + 1) }
+            if a == "--setting-sources" && i + 1 < argc { settingVal = os.argv(i + 1) }
+            if a == "--system-prompt" && i + 1 < argc { sysPrompt = os.argv(i + 1) }
+            if a == "--model" && i + 1 < argc { model = os.argv(i + 1) }
+            if a == "--effort" && i + 1 < argc { effort = os.argv(i + 1) }
+        }
+
+        if !sawP || !sawNoPersist || !sawStrictMcp || outFmt != "json" || permMode != "plan" || toolsVal != "" || settingVal != "" || sysPrompt.len == 0 {
+            eprintln("mock claude: missing required isolation flags")
+            return (true, 95)
+        }
+        let wsMode = (fs.mode(cwd) ?? 0usize) & 0o777
+        if wsMode != 0o700 || !dirIsEmpty(cwd) || promptLen == 0 {
+            eprintln("mock claude: cwd not an empty 0700 workspace or empty stdin")
+            return (true, 96)
+        }
+
+        if testRoot.len > 0 {
+            var lpBuf: [640]u8
+            let lp = format(lpBuf[..], "{}/claude.log", testRoot) ?? ""
+            var recBuf: [2048]u8
+            let rec = format(recBuf[..], "CWD={}\nMODEL={}\nEFFORT={}\n", cwd, model, effort) ?? ""
+            if lp.len > 0 && rec.len > 0 {
+                let _ = writeFile(lp, rec.bytes())
+            }
+        }
+
+        var inner = ""
+        if str.contains(prompt, "PR Range:") {
+            inner = "{\"title\":\"Add claude PR feature\",\"body\":\"## Summary\\nUpdates `src/app.kd` on `feat/pr-test`.\\n\"}"
+        } else if str.contains(prompt, "Staged Files") {
+            inner = "{\"action\":\"feat\",\"scope\":\"claude\",\"subject\":\"update demo via claude\",\"body\":[\"update `demo.kd` cleanly\"],\"breaking\":false,\"breaking_reason\":\"\"}"
+        } else if str.contains(prompt, "\"steps\":[]") {
+            inner = "{\"argv\":[\"/bin/cat\",\"demo.kd\"]}"
+        } else {
+            inner = "{\"final\":\"claude-cell-ok\"}"
+        }
+
+        var w = json.JsonInit(httpRespBuf.len)
+        json.ArrBegin(&mut w, httpRespBuf[..])
+        json.ObjBegin(&mut w, httpRespBuf[..])
+        json.Key(&mut w, httpRespBuf[..], b"type")
+        json.StrVal(&mut w, httpRespBuf[..], b"system")
+        json.ObjEnd(&mut w, httpRespBuf[..])
+        json.ObjBegin(&mut w, httpRespBuf[..])
+        json.Key(&mut w, httpRespBuf[..], b"type")
+        json.StrVal(&mut w, httpRespBuf[..], b"result")
+        json.Key(&mut w, httpRespBuf[..], b"subtype")
+        json.StrVal(&mut w, httpRespBuf[..], b"success")
+        json.Key(&mut w, httpRespBuf[..], b"is_error")
+        json.BoolVal(&mut w, httpRespBuf[..], false)
+        json.Key(&mut w, httpRespBuf[..], b"duration_ms")
+        json.U64Val(&mut w, httpRespBuf[..], 321u64)
+        json.Key(&mut w, httpRespBuf[..], b"result")
+        json.StrVal(&mut w, httpRespBuf[..], inner.bytes())
+        json.Key(&mut w, httpRespBuf[..], b"usage")
+        json.ObjBegin(&mut w, httpRespBuf[..])
+        json.Key(&mut w, httpRespBuf[..], b"input_tokens")
+        json.U64Val(&mut w, httpRespBuf[..], 50u64)
+        json.Key(&mut w, httpRespBuf[..], b"output_tokens")
+        json.U64Val(&mut w, httpRespBuf[..], 20u64)
+        json.ObjEnd(&mut w, httpRespBuf[..])
+        json.ObjEnd(&mut w, httpRespBuf[..])
+        json.ArrEnd(&mut w, httpRespBuf[..])
+        let outJson = json.JsonText(&w, httpRespBuf[..]) ?? b"[]"
+        println("{}", outJson.as_str())
+        return (true, 0)
+    }
+
+    return (false, 0)
+}
+
+// ── Socket, HTTP Server & Independent SigV4 Verification Helpers ─────────────
+
+func waitChild(pid: i32, timeoutMs: u64) -> (bool, i32) uses /proc:exec, /clock:ro {
+    let start = clock.mono_ns()
+    var status = 125i32
+    while true {
+        let r = proc.wait_nb(pid, &mut status)
+        if r.err != 0 {
+            return (false, 125)
+        }
+        if r.val {
+            return (true, status)
+        }
+        if (clock.mono_ns() - start) / 1000000u64 >= timeoutMs {
+            let _ = proc.kill(pid, 9)
+            return (false, 124)
+        }
+        clock.sleep_ms(5)
+    }
+    return (false, 125)
+}
+
+func writeAllNet(fd: i32, data: []u8) -> bool uses /net:rw {
+    var sent = 0usize
+    while sent < data.len {
+        let wr = net.write_timeout(fd, data[sent..data.len], 5000u32)
+        if wr.err != 0 || wr.val == 0 {
+            return false
+        }
+        sent += wr.val
+    }
+    return true
+}
+
+func readHttpRequest(fd: i32, mut dst: []mut u8) -> (bool, usize, usize) uses /net:rw {
+    var total = 0usize
+    var hdrEnd = 0usize
+    while total < dst.len {
+        let rr = net.read_timeout(fd, dst[total..dst.len], 5000u32)
+        if rr.err != 0 || rr.val == 0 {
+            break
+        }
+        total += rr.val
+        if hdrEnd == 0 && total >= 4 {
+            for k in 0..total - 3 {
+                if dst[k] == 13 && dst[k + 1] == 10 && dst[k + 2] == 13 && dst[k + 3] == 10 {
+                    hdrEnd = k + 4
+                    break
+                }
+            }
+        }
+        if hdrEnd > 0 {
+            let cl = findHttpHeader(dst[0..hdrEnd], "Content-Length")
+            let wantBody = json.ReadU64(cl.bytes()) ?? 0u64
+            if total >= hdrEnd + (wantBody as usize) {
+                return (true, hdrEnd, hdrEnd + (wantBody as usize))
+            }
+        }
+    }
+    return (hdrEnd > 0, hdrEnd, total)
+}
+
+func asciiEqFold(a: []u8, b: []u8) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        let ca = if a[i] >= 65 && a[i] <= 90 { a[i] + 32 } else { a[i] }
+        let cb = if b[i] >= 65 && b[i] <= 90 { b[i] + 32 } else { b[i] }
+        if ca != cb {
+            return false
+        }
+    }
+    return true
+}
+
+func findHttpHeader(head: []u8, wantName: str) -> str {
+    var pos = 0usize
+    var first = true
+    while pos < head.len {
+        var end = pos
+        while end < head.len && head[end] != 10u8 {
+            end += 1
+        }
+        var line = head[pos..end]
+        pos = end + 1
+        if line.len > 0 && line[line.len - 1] == 13u8 {
+            line = line[0..line.len - 1]
+        }
+        if first {
+            first = false
+            continue
+        }
+        if line.len == 0 {
+            break
+        }
+        var col = 0usize
+        while col < line.len && line[col] != 58u8 {
+            col += 1
+        }
+        if col < line.len && asciiEqFold(line[0..col], wantName.bytes()) {
+            return text.TrimAscii(line[col + 1..line.len]).as_str()
+        }
+    }
+    return ""
+}
+
+func httpRequestTarget(head: []u8) -> str {
+    var end = 0usize
+    while end < head.len && head[end] != 10u8 && head[end] != 13u8 {
+        end += 1
+    }
+    let line = head[0..end]
+    let (_, rest) = text.Cut(line, 32u8) ?? (b"", b"")
+    let (target, _) = text.Cut(rest, 32u8) ?? (b"", b"")
+    return target.as_str()
+}
+
+func sendHttpJson(fd: i32, statusLine: str, jsonBody: str) -> bool uses /net:rw {
+    var hBuf: [512]u8
+    let hdr = format(hBuf[..], "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", statusLine, jsonBody.len) ?? ""
+    if hdr.len == 0 {
+        return false
+    }
+    return writeAllNet(fd, hdr.bytes()) && writeAllNet(fd, jsonBody.bytes())
+}
+
+func readSockLine(fd: i32, mut dst: []mut u8) -> usize uses /net:rw {
+    var total = 0usize
+    while total < dst.len {
+        let rr = net.read_timeout(fd, dst[total..dst.len], 5000u32)
+        if rr.err != 0 || rr.val == 0 {
+            break
+        }
+        total += rr.val
+        for k in 0..total {
+            if dst[k] == 10u8 {
+                return k
+            }
+        }
+    }
+    return 0
+}
+
+func listenLoopbackPort(portOut: &mut u32) -> i32 uses /net:rw {
+    var p = 19811u32
+    while p < 19860u32 {
+        var aBuf: [32]u8
+        let addr = format(aBuf[..], "127.0.0.1:{}", p) ?? ""
+        let lfd = net.listen(addr) ?? -1i32
+        if lfd >= 0 {
+            *portOut = p
+            return lfd
+        }
+        p += 1
+    }
+    *portOut = 0
+    return -1
+}
+
+// Independently verify AWS SigV4 Authorization header on received HTTP request.
+func verifySigV4Request(
+    head: []u8,
+    body: []u8,
+    wantRegion: str,
+    accessKey: str,
+    secretKey: str,
+    sessionToken: str,
+) -> bool {
+    let wirePath = httpRequestTarget(head)
+    let host = findHttpHeader(head, "Host")
+    let amzDate = findHttpHeader(head, "X-Amz-Date")
+    let gotSha = findHttpHeader(head, "X-Amz-Content-Sha256")
+    let gotTok = findHttpHeader(head, "X-Amz-Security-Token")
+    let gotAuth = findHttpHeader(head, "Authorization")
+    if amzDate.len != 16 || gotTok != sessionToken || host.len == 0 {
+        return false
+    }
+    let dateStamp = amzDate.bytes()[0..8].as_str()
+
+    var pd: crypto.Sha256Digest
+    crypto.Sha256Oneshot(body, &mut pd)
+    var pHex: [64]u8
+    if (hex.Encode(pd.bytes[..], pHex[..]) ?? 0usize) != 64 || pHex[0..64].as_str() != gotSha {
+        return false
+    }
+
+    // Double-encode path segments per AWS SigV4 spec.
+    var cUriBuf: [1024]u8
+    var cu = 0usize
+    var pos = 0usize
+    let wp = wirePath.bytes()
+    var segEnc: [512]u8
+    while pos < wp.len {
+        if wp[pos] == 47u8 {
+            cUriBuf[cu] = 47u8
+            cu += 1
+            pos += 1
+            continue
+        }
+        var end = pos
+        while end < wp.len && wp[end] != 47u8 {
+            end += 1
+        }
+        let en = url.PercentEncode(wp[pos..end], segEnc[..]) ?? 0usize
+        if en == 0 || cu + en > cUriBuf.len {
+            return false
+        }
+        for k in 0..en {
+            cUriBuf[cu + k] = segEnc[k]
+        }
+        cu += en
+        pos = end
+    }
+
+    var crBuf: [4096]u8
+    var cr = text.NewStringBuilder(crBuf[..])
+    let _ = cr.Append("POST\n")
+    let _ = cr.Append(cUriBuf[0..cu].as_str())
+    let _ = cr.Append("\n\ncontent-type:application/json\nhost:")
+    let _ = cr.Append(host)
+    let _ = cr.Append("\nx-amz-content-sha256:")
+    let _ = cr.Append(gotSha)
+    let _ = cr.Append("\nx-amz-date:")
+    let _ = cr.Append(amzDate)
+    let _ = cr.Append("\n")
+    var sh = "content-type;host;x-amz-content-sha256;x-amz-date"
+    if sessionToken.len > 0 {
+        let _ = cr.Append("x-amz-security-token:")
+        let _ = cr.Append(sessionToken)
+        let _ = cr.Append("\n")
+        sh = "content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token"
+    }
+    let _ = cr.Append("\n")
+    let _ = cr.Append(sh)
+    let _ = cr.Append("\n")
+    let _ = cr.Append(gotSha)
+
+    var crd: crypto.Sha256Digest
+    crypto.Sha256Oneshot(cr.Bytes(), &mut crd)
+    var crHex: [64]u8
+    if (hex.Encode(crd.bytes[..], crHex[..]) ?? 0usize) != 64 {
+        return false
+    }
+
+    var scBuf: [128]u8
+    let scope = format(scBuf[..], "{}/{}/bedrock/aws4_request", dateStamp, wantRegion) ?? ""
+    var stsBuf: [512]u8
+    let sts = format(stsBuf[..], "AWS4-HMAC-SHA256\n{}\n{}\n{}", amzDate, scope, crHex[0..64].as_str()) ?? ""
+
+    var k0Buf: [256]u8
+    let k0 = format(k0Buf[..], "AWS4{}", secretKey) ?? ""
+    var kd: crypto.Sha256Digest
+    var kr: crypto.Sha256Digest
+    var ks: crypto.Sha256Digest
+    var ksg: crypto.Sha256Digest
+    var sig: crypto.Sha256Digest
+    crypto.HmacSha256(k0.bytes(), dateStamp.bytes(), &mut kd)
+    crypto.HmacSha256(kd.bytes[..], wantRegion.bytes(), &mut kr)
+    crypto.HmacSha256(kr.bytes[..], b"bedrock", &mut ks)
+    crypto.HmacSha256(ks.bytes[..], b"aws4_request", &mut ksg)
+    crypto.HmacSha256(ksg.bytes[..], sts.bytes(), &mut sig)
+
+    var sigHex: [64]u8
+    if (hex.Encode(sig.bytes[..], sigHex[..]) ?? 0usize) != 64 {
+        return false
+    }
+    var wantAuthBuf: [512]u8
+    let wantAuth = format(wantAuthBuf[..], "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}", accessKey, scope, sh, sigHex[0..64].as_str()) ?? ""
+    return gotAuth == wantAuth
+}
+
+// ── Live Provider End-to-End Test Suite ──────────────────────────────────────
+
+func runProvidersLiveSuite() -> bool uses /proc:exec, /fs:rw, /env:ro, /clock:ro, /net:rw, /io/stdout:wo, /io/stderr:wo {
+    var repoBuf: [640]u8
+    let repo = format(repoBuf[..], "{}/repo", root) ?? ""
+    var n = 0usize
+
+    // Ensure repo is on main with a clean staged edit to demo.kd for commit tests.
+    let coMain = ["checkout", "main"]
+    let rst = ["reset", "--hard", "HEAD"]
+    if !mustGit(repo, coMain[..]) || !mustGit(repo, rst[..]) {
+        return fail("prov-setup", "reset repo")
+    }
+    var demoBuf: [640]u8
+    let demoPath = format(demoBuf[..], "{}/demo.kd", repo) ?? ""
+    if !writeFile(demoPath, b"func demo() -> i32 { return 77 }\n") {
+        return fail("prov-setup", "write demo.kd")
+    }
+    let addDemo = ["add", "demo.kd"]
+    if !mustGit(repo, addDemo[..]) {
+        return fail("prov-setup", "git add demo.kd")
+    }
+
+    // ── 1. Mutual Exclusion (exit code 2) & Non-Loopback Plaintext Rejection ─
+    let me1 = [inuBin, "commit", "-C", repo, "--openrouter", "--bedrock", "--dry-run"]
+    if runInDir(root, me1[..], b"", outBuf[..], &mut n) != 2 {
+        return fail("mutual-excl-commit-1", "expected exit 2 for --openrouter --bedrock")
+    }
+    let me2 = [inuBin, "commit", "-C", repo, "--codex", "--claude", "--dry-run"]
+    if runInDir(root, me2[..], b"", outBuf[..], &mut n) != 2 {
+        return fail("mutual-excl-commit-2", "expected exit 2 for --codex --claude")
+    }
+    let me3 = [inuBin, "pr", "-C", repo, "--backend", "openrouter", "--bedrock", "--dry-run"]
+    if runInDir(root, me3[..], b"", outBuf[..], &mut n) != 2 {
+        return fail("mutual-excl-pr", "expected exit 2 for --backend openrouter --bedrock")
+    }
+    let me4 = [inuBin, "-p", "hi", "--openrouter", "--bedrock"]
+    if runInDir(root, me4[..], b"", outBuf[..], &mut n) != 2 {
+        return fail("mutual-excl-agent-1", "expected exit 2 for --openrouter --bedrock")
+    }
+    let me5 = [inuBin, "-p", "hi", "--local", "m", "--claude-code"]
+    if runInDir(root, me5[..], b"", outBuf[..], &mut n) != 2 {
+        return fail("mutual-excl-agent-2", "expected exit 2 for --local --claude-code")
+    }
+    let me6 = [inuBin, "-p", "hi", "--harness", "/bin/cat", "--codex"]
+    if runInDir(root, me6[..], b"", outBuf[..], &mut n) != 2 {
+        return fail("mutual-excl-agent-3", "expected exit 2 for --harness --codex")
+    }
+    // Plaintext non-loopback HTTP base URL must be rejected.
+    var badEnv = [pathEnv, homeEnv, stateEnv, tmpEnv, xdgEnv, rootEnv, "INU_OPENROUTER_BASE_URL=http://openrouter.ai/api/v1", "OPENROUTER_API_KEY=sk-test"]
+    var logOutBuf: [640]u8
+    let logOut = format(logOutBuf[..], "{}/prov-out.log", root) ?? ""
+    let badUrlArgs = ["commit", "-C", repo, "--openrouter", "--dry-run"]
+    let chBad = proc.start(inuBin, badUrlArgs[..], badEnv[..], root, "", logOut, logOut)
+    if chBad.err != 0 { return fail("plain-http-reject", "spawn failed") }
+    let (doneBad, rcBad) = waitChild(chBad.val, 10000)
+    if !doneBad || rcBad == 0 {
+        return fail("plain-http-reject", "expected non-loopback plaintext http:// to fail")
+    }
+    pass("provider mutual exclusion (exit 2) and non-loopback plaintext HTTP rejection")
+
+    // ── 2. OpenRouter Live Loopback HTTP + Agent Loop + Zero-Secret Egress ───
+    var port = 0u32
+    let lfd = listenLoopbackPort(&mut port)
+    if lfd < 0 {
+        return fail("loopback-listen", "cannot bind loopback test port")
+    }
+    defer net.close(lfd)
+
+    var orUrlEnvBuf: [128]u8
+    let orUrlEnv = format(orUrlEnvBuf[..], "INU_OPENROUTER_BASE_URL=http://127.0.0.1:{}/api/v1", port) ?? ""
+    let orEnv = [
+        pathEnv, homeEnv, stateEnv, tmpEnv, xdgEnv, rootEnv,
+        orUrlEnv,
+        "OPENROUTER_API_KEY=sk-or-secret-never-leak-42",
+        "INU_OPENROUTER_REFERER=https://example.test/inu",
+        "INU_OPENROUTER_TITLE=inu-live-test",
+    ]
+
+    // 2a. OpenRouter `inu commit --openrouter ... --effort high --dry-run --strict`
+    let orCommitArgs = ["commit", "-C", repo, "--openrouter", "anthropic/claude-sonnet-4", "--effort", "high", "--dry-run", "--strict", "--verbose"]
+    let chOr1 = proc.start(inuBin, orCommitArgs[..], orEnv[..], root, "", logOut, logOut)
+    if chOr1.err != 0 { return fail("openrouter-commit", "spawn failed") }
+    let cfd1 = net.accept_timeout(lfd, 5000u32)
+    if cfd1.err != 0 { return fail("openrouter-commit", "accept timeout") }
+    let (okH1, hEnd1, tot1) = readHttpRequest(cfd1.val, httpReqBuf[..])
+    if !okH1 { net.close(cfd1.val); return fail("openrouter-commit", "bad HTTP request") }
+    let head1 = httpReqBuf[0..hEnd1]
+    let body1 = httpReqBuf[hEnd1..tot1].as_str()
+    if httpRequestTarget(head1) != "/api/v1/chat/completions" ||
+       findHttpHeader(head1, "Authorization") != "Bearer sk-or-secret-never-leak-42" ||
+       findHttpHeader(head1, "HTTP-Referer") != "https://example.test/inu" ||
+       findHttpHeader(head1, "X-Title") != "inu-live-test" ||
+       !str.contains(body1, "\"reasoning\":{\"effort\":\"high\"}") {
+        net.close(cfd1.val)
+        return fail("openrouter-commit-headers", head1.as_str())
+    }
+    let _ = sendHttpJson(cfd1.val, "200 OK", "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"{\\\"action\\\":\\\"feat\\\",\\\"scope\\\":\\\"openrouter\\\",\\\"subject\\\":\\\"return 77 from demo\\\",\\\"body\\\":[\\\"update `demo.kd` to return 77\\\"],\\\"breaking\\\":false,\\\"breaking_reason\\\":\\\"\\\"}\"}}],\"usage\":{\"prompt_tokens\":111,\"completion_tokens\":22,\"completion_tokens_details\":{\"reasoning_tokens\":9}}}")
+    net.close(cfd1.val)
+    let (dOr1, rcOr1) = waitChild(chOr1.val, 10000)
+    let outOr1 = readFileStr(logOut, provLogBuf[..])
+    if !dOr1 || rcOr1 != 0 || !str.contains(outOr1, "feat(openrouter): return 77 from demo") || str.contains(outOr1, "sk-or-secret-never-leak-42") {
+        return fail("openrouter-commit-out", outOr1)
+    }
+
+    // 2b. OpenRouter `inu pr --backend openrouter --model ...`
+    let orPrArgs = ["pr", "-C", repo, "--backend", "openrouter", "--model", "anthropic/claude-sonnet-4", "--head", "feat/pr-test", "--template=false", "--dry-run", "--strict"]
+    let chOr2 = proc.start(inuBin, orPrArgs[..], orEnv[..], root, "", logOut, logOut)
+    if chOr2.err != 0 { return fail("openrouter-pr", "spawn failed") }
+    let cfd2 = net.accept_timeout(lfd, 5000u32)
+    if cfd2.err != 0 { return fail("openrouter-pr", "accept timeout") }
+    let (_, _, _) = readHttpRequest(cfd2.val, httpReqBuf[..])
+    let _ = sendHttpJson(cfd2.val, "200 OK", "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"{\\\"title\\\":\\\"Add openrouter PR\\\",\\\"body\\\":\\\"## Summary\\\\nUpdates `src/app.kd` on `feat/pr-test`.\\\\n\\\"}\"}}],\"usage\":{\"prompt_tokens\":90,\"completion_tokens\":18}}")
+    net.close(cfd2.val)
+    let (dOr2, rcOr2) = waitChild(chOr2.val, 10000)
+    let outOr2 = readFileStr(logOut, provLogBuf[..])
+    if !dOr2 || rcOr2 != 0 || !str.contains(outOr2, "Title: Add openrouter PR") {
+        return fail("openrouter-pr-out", outOr2)
+    }
+
+    // 2c. OpenRouter native agent loop (`inu -p ... --openrouter ... --json`) executing tool inside Cells!
+    let orAgentArgs = ["-p", "read demo.kd", "--openrouter", "anthropic/claude-sonnet-4", "--json"]
+    let chOr3 = proc.start(inuBin, orAgentArgs[..], orEnv[..], repo, "", logOut, logOut)
+    if chOr3.err != 0 { return fail("openrouter-agent", "spawn failed") }
+    // Turn 1: return argv tool action.
+    let cfd3a = net.accept_timeout(lfd, 10000u32)
+    if cfd3a.err != 0 { return fail("openrouter-agent-t1", "accept timeout") }
+    let (_, _, _) = readHttpRequest(cfd3a.val, httpReqBuf[..])
+    let _ = sendHttpJson(cfd3a.val, "200 OK", "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"{\\\"argv\\\":[\\\"/bin/cat\\\",\\\"demo.kd\\\"]}\"}}]}")
+    net.close(cfd3a.val)
+    // Turn 2: verify tool output from Cells arrived in prompt, return final.
+    let cfd3b = net.accept_timeout(lfd, 10000u32)
+    if cfd3b.err != 0 { return fail("openrouter-agent-t2", "accept timeout") }
+    let (_, hEnd3b, tot3b) = readHttpRequest(cfd3b.val, httpReqBuf[..])
+    let turn2Body = httpReqBuf[hEnd3b..tot3b].as_str()
+    if !str.contains(turn2Body, "return 77") {
+        net.close(cfd3b.val)
+        return fail("openrouter-agent-cell-output", "Cells cat output missing in turn 2")
+    }
+    let _ = sendHttpJson(cfd3b.val, "200 OK", "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"{\\\"final\\\":\\\"openrouter-cell-ok\\\"}\"}}]}")
+    net.close(cfd3b.val)
+    let (dOr3, rcOr3) = waitChild(chOr3.val, 15000)
+    let outOr3 = readFileStr(logOut, provLogBuf[..])
+    var wsOrBuf: [64]u8
+    let wsOrSpan = json.Field(lastLine(outOr3.bytes()), b"workspace") ?? json.JsonSpan.{  }
+    let wsOr = (json.UnescapeString(lastLine(outOr3.bytes())[wsOrSpan.start..wsOrSpan.end], wsOrBuf[..]) ?? b"").as_str()
+    if wsOr.len > 0 {
+        let rmOr = ["cells", "ws", "rm", wsOr]
+        let _ = runInDir(root, rmOr[..], b"", auxBuf[..], &mut n)
+    }
+    if !dOr3 || rcOr3 != 0 || !str.contains(outOr3, "openrouter-cell-ok") {
+        return fail("openrouter-agent-out", outOr3)
+    }
+
+    // 2d. OpenRouter zero-secret k8d egress.sock (NO OPENROUTER_API_KEY set!).
+    var egSockBuf: [600]u8
+    var egAddrBuf: [640]u8
+    let egSock = format(egSockBuf[..], "{}/or-egress.sock", root) ?? ""
+    let egAddr = format(egAddrBuf[..], "unix:{}", egSock) ?? ""
+    let efd = net.listen(egAddr) ?? -1i32
+    if efd < 0 { return fail("openrouter-egress", "cannot listen unix sock") }
+    defer {
+        net.close(efd)
+        fs.unlink(egSock)
+    }
+    let noKeyEnv = [pathEnv, homeEnv, stateEnv, tmpEnv, xdgEnv, rootEnv]
+    let orEgArgs = ["commit", "-C", repo, "--openrouter", "anthropic/claude-sonnet-4", "--egress-model-sock", egSock, "--dry-run", "--strict"]
+    let chOr4 = proc.start(inuBin, orEgArgs[..], noKeyEnv[..], root, "", logOut, logOut)
+    if chOr4.err != 0 { return fail("openrouter-egress", "spawn failed") }
+    let ec4 = net.accept_timeout(efd, 5000u32)
+    if ec4.err != 0 { return fail("openrouter-egress", "accept timeout") }
+    let elen4 = readSockLine(ec4.val, egressLineBuf[..])
+    let env4 = egressLineBuf[0..elen4].as_str()
+    if !str.contains(env4, "https://openrouter.ai/api/v1/chat/completions") || str.contains(env4, "Authorization") || !str.contains(env4, "HTTP-Referer") {
+        net.close(ec4.val)
+        return fail("openrouter-egress-wire", env4)
+    }
+    let _ = writeAllNet(ec4.val, b"200\n{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"{\\\"action\\\":\\\"feat\\\",\\\"scope\\\":\\\"egress\\\",\\\"subject\\\":\\\"return 77 via openrouter egress\\\",\\\"body\\\":[\\\"update `demo.kd`\\\"],\\\"breaking\\\":false,\\\"breaking_reason\\\":\\\"\\\"}\"}}]}")
+    net.close(ec4.val)
+    let (dOr4, rcOr4) = waitChild(chOr4.val, 10000)
+    let outOr4 = readFileStr(logOut, provLogBuf[..])
+    if !dOr4 || rcOr4 != 0 || !str.contains(outOr4, "feat(egress):") {
+        return fail("openrouter-egress-out", outOr4)
+    }
+    pass("OpenRouter live loopback HTTP (commit, pr, agent loop in Cells) + zero-secret egress.sock")
+
+    // ── 3. AWS Bedrock Live SigV4 + Bearer Auth + Agent Loop + Egress ────────
+    var credFileBuf: [640]u8
+    var cfgFileBuf: [640]u8
+    let credFile = format(credFileBuf[..], "{}/aws-credentials", root) ?? ""
+    let cfgFile = format(cfgFileBuf[..], "{}/aws-config", root) ?? ""
+    let _ = writeFile(credFile, b"[testprof]\naws_access_key_id = AKIA_TEST_KEY_1234\naws_secret_access_key = SUPER_SECRET_BEDROCK_KEY_9876\naws_session_token = STS_SESSION_TOK_5555\n")
+    let _ = writeFile(cfgFile, b"[profile testprof]\nregion = us-west-2\n")
+
+    var brEpEnvBuf: [128]u8
+    var credEnvBuf: [700]u8
+    var cfgEnvBuf: [700]u8
+    let brEpEnv = format(brEpEnvBuf[..], "INU_BEDROCK_ENDPOINT=http://127.0.0.1:{}", port) ?? ""
+    let credEnv = format(credEnvBuf[..], "AWS_SHARED_CREDENTIALS_FILE={}", credFile) ?? ""
+    let cfgEnv = format(cfgEnvBuf[..], "AWS_CONFIG_FILE={}", cfgFile) ?? ""
+    let brSigEnv = [pathEnv, homeEnv, stateEnv, tmpEnv, xdgEnv, rootEnv, brEpEnv, credEnv, cfgEnv]
+
+    // 3a. Native SigV4 + INI profile + STS token on `inu commit --bedrock`
+    let brCommitArgs = ["commit", "-C", repo, "--bedrock", "us.anthropic.claude-sonnet-4-20250514-v1:0", "--aws-profile", "testprof", "--dry-run", "--strict", "--verbose"]
+    let chBr1 = proc.start(inuBin, brCommitArgs[..], brSigEnv[..], root, "", logOut, logOut)
+    if chBr1.err != 0 { return fail("bedrock-sigv4", "spawn failed") }
+    let bfd1 = net.accept_timeout(lfd, 5000u32)
+    if bfd1.err != 0 { return fail("bedrock-sigv4", "accept timeout") }
+    let (okB1, bhEnd1, bTot1) = readHttpRequest(bfd1.val, httpReqBuf[..])
+    if !okB1 { net.close(bfd1.val); return fail("bedrock-sigv4", "bad HTTP request") }
+    let bHead1 = httpReqBuf[0..bhEnd1]
+    let bBody1 = httpReqBuf[bhEnd1..bTot1]
+    if httpRequestTarget(bHead1) != "/model/us.anthropic.claude-sonnet-4-20250514-v1%3A0/converse" ||
+       !verifySigV4Request(bHead1, bBody1, "us-west-2", "AKIA_TEST_KEY_1234", "SUPER_SECRET_BEDROCK_KEY_9876", "STS_SESSION_TOK_5555") ||
+       !str.contains(bBody1.as_str(), "\"inferenceConfig\"") {
+        net.close(bfd1.val)
+        return fail("bedrock-sigv4-verify", bHead1.as_str())
+    }
+    let _ = sendHttpJson(bfd1.val, "200 OK", "{\"stopReason\":\"end_turn\",\"output\":{\"message\":{\"role\":\"assistant\",\"content\":[{\"reasoningContent\":{\"reasoningText\":{\"text\":\"skip me\"}}},{\"text\":\"{\\\"action\\\":\\\"feat\\\",\\\"scope\\\":\\\"bedrock\\\",\\\"subject\\\":\\\"return 77 in demo.kd\\\",\\\"body\\\":[\\\"update `demo.kd` to return 77\\\"],\\\"breaking\\\":false,\\\"breaking_reason\\\":\\\"\\\"}\"}]}},\"usage\":{\"inputTokens\":88,\"outputTokens\":17}}")
+    net.close(bfd1.val)
+    let (dBr1, rcBr1) = waitChild(chBr1.val, 10000)
+    let outBr1 = readFileStr(logOut, provLogBuf[..])
+    if !dBr1 || rcBr1 != 0 || !str.contains(outBr1, "feat(bedrock): return 77 in demo.kd") ||
+       str.contains(outBr1, "SUPER_SECRET_BEDROCK_KEY_9876") || str.contains(outBr1, "STS_SESSION_TOK_5555") {
+        return fail("bedrock-sigv4-out", outBr1)
+    }
+
+    // 3b. Bedrock API Key (Bearer Auth) on `inu pr --bedrock`
+    let brBearerEnv = [pathEnv, homeEnv, stateEnv, tmpEnv, xdgEnv, rootEnv, brEpEnv, "AWS_BEARER_TOKEN_BEDROCK=bedrock-bearer-secret-999"]
+    let brPrArgs = ["pr", "-C", repo, "--bedrock", "--aws-region", "us-east-1", "--head", "feat/pr-test", "--template=false", "--dry-run", "--strict"]
+    let chBr2 = proc.start(inuBin, brPrArgs[..], brBearerEnv[..], root, "", logOut, logOut)
+    if chBr2.err != 0 { return fail("bedrock-bearer", "spawn failed") }
+    let bfd2 = net.accept_timeout(lfd, 5000u32)
+    if bfd2.err != 0 { return fail("bedrock-bearer", "accept timeout") }
+    let (okB2, bhEnd2, _) = readHttpRequest(bfd2.val, httpReqBuf[..])
+    let bHead2 = httpReqBuf[0..bhEnd2]
+    if !okB2 || findHttpHeader(bHead2, "Authorization") != "Bearer bedrock-bearer-secret-999" || findHttpHeader(bHead2, "X-Amz-Date").len != 0 {
+        net.close(bfd2.val)
+        return fail("bedrock-bearer-hdr", bHead2.as_str())
+    }
+    let _ = sendHttpJson(bfd2.val, "200 OK", "{\"stopReason\":\"end_turn\",\"output\":{\"message\":{\"role\":\"assistant\",\"content\":[{\"text\":\"{\\\"title\\\":\\\"Add bedrock PR\\\",\\\"body\\\":\\\"## Summary\\\\nUpdates `src/app.kd` on `feat/pr-test`.\\\\n\\\"}\"}]}},\"usage\":{\"inputTokens\":60,\"outputTokens\":14}}")
+    net.close(bfd2.val)
+    let (dBr2, rcBr2) = waitChild(chBr2.val, 10000)
+    let outBr2 = readFileStr(logOut, provLogBuf[..])
+    if !dBr2 || rcBr2 != 0 || !str.contains(outBr2, "Title: Add bedrock PR") || str.contains(outBr2, "bedrock-bearer-secret-999") {
+        return fail("bedrock-bearer-out", outBr2)
+    }
+
+    // 3c. Bedrock native agent loop (`inu -p ... --bedrock --json`) executing tool in Cells!
+    let brAgentArgs = ["-p", "read demo.kd", "--bedrock", "--aws-profile", "testprof", "--json"]
+    let chBr3 = proc.start(inuBin, brAgentArgs[..], brSigEnv[..], repo, "", logOut, logOut)
+    if chBr3.err != 0 { return fail("bedrock-agent", "spawn failed") }
+    let bfd3a = net.accept_timeout(lfd, 10000u32)
+    if bfd3a.err != 0 { return fail("bedrock-agent-t1", "accept timeout") }
+    let (_, _, _) = readHttpRequest(bfd3a.val, httpReqBuf[..])
+    let _ = sendHttpJson(bfd3a.val, "200 OK", "{\"stopReason\":\"end_turn\",\"output\":{\"message\":{\"role\":\"assistant\",\"content\":[{\"text\":\"{\\\"argv\\\":[\\\"/bin/cat\\\",\\\"demo.kd\\\"]}\"}]}}}")
+    net.close(bfd3a.val)
+    let bfd3b = net.accept_timeout(lfd, 10000u32)
+    if bfd3b.err != 0 { return fail("bedrock-agent-t2", "accept timeout") }
+    let (_, bhEnd3b, bTot3b) = readHttpRequest(bfd3b.val, httpReqBuf[..])
+    if !str.contains(httpReqBuf[bhEnd3b..bTot3b].as_str(), "return 77") {
+        net.close(bfd3b.val)
+        return fail("bedrock-agent-cell-output", "Cells output missing in Bedrock turn 2")
+    }
+    let _ = sendHttpJson(bfd3b.val, "200 OK", "{\"stopReason\":\"end_turn\",\"output\":{\"message\":{\"role\":\"assistant\",\"content\":[{\"text\":\"{\\\"final\\\":\\\"bedrock-cell-ok\\\"}\"}]}}}")
+    net.close(bfd3b.val)
+    let (dBr3, rcBr3) = waitChild(chBr3.val, 15000)
+    let outBr3 = readFileStr(logOut, provLogBuf[..])
+    var wsBrBuf: [64]u8
+    let wsBrSpan = json.Field(lastLine(outBr3.bytes()), b"workspace") ?? json.JsonSpan.{  }
+    let wsBr = (json.UnescapeString(lastLine(outBr3.bytes())[wsBrSpan.start..wsBrSpan.end], wsBrBuf[..]) ?? b"").as_str()
+    if wsBr.len > 0 {
+        let rmBr = ["cells", "ws", "rm", wsBr]
+        let _ = runInDir(root, rmBr[..], b"", auxBuf[..], &mut n)
+    }
+    if !dBr3 || rcBr3 != 0 || !str.contains(outBr3, "bedrock-cell-ok") {
+        return fail("bedrock-agent-out", outBr3)
+    }
+
+    // 3d. Bedrock zero-secret k8d egress.sock
+    let brEgArgs = ["commit", "-C", repo, "--bedrock", "--aws-region", "us-east-1", "--egress-model-sock", egSock, "--dry-run", "--strict"]
+    let chBr4 = proc.start(inuBin, brEgArgs[..], noKeyEnv[..], root, "", logOut, logOut)
+    if chBr4.err != 0 { return fail("bedrock-egress", "spawn failed") }
+    let bc4 = net.accept_timeout(efd, 5000u32)
+    if bc4.err != 0 { return fail("bedrock-egress", "accept timeout") }
+    let blen4 = readSockLine(bc4.val, egressLineBuf[..])
+    let benv4 = egressLineBuf[0..blen4].as_str()
+    if !str.contains(benv4, "https://bedrock-runtime.us-east-1.amazonaws.com/model/us.anthropic.claude-sonnet-4-20250514-v1%3A0/converse") ||
+       str.contains(benv4, "Authorization") || str.contains(benv4, "X-Amz-Security-Token") {
+        net.close(bc4.val)
+        return fail("bedrock-egress-wire", benv4)
+    }
+    let _ = writeAllNet(bc4.val, b"200\n{\"stopReason\":\"end_turn\",\"output\":{\"message\":{\"role\":\"assistant\",\"content\":[{\"text\":\"{\\\"action\\\":\\\"feat\\\",\\\"scope\\\":\\\"bedrock-egress\\\",\\\"subject\\\":\\\"return 77 via bedrock egress\\\",\\\"body\\\":[\\\"update `demo.kd`\\\"],\\\"breaking\\\":false,\\\"breaking_reason\\\":\\\"\\\"}\"}]}}}")
+    net.close(bc4.val)
+    let (dBr4, rcBr4) = waitChild(chBr4.val, 10000)
+    let outBr4 = readFileStr(logOut, provLogBuf[..])
+    if !dBr4 || rcBr4 != 0 || !str.contains(outBr4, "feat(bedrock-egress):") {
+        return fail("bedrock-egress-out", outBr4)
+    }
+    pass("AWS Bedrock live SigV4 (verified independently), Bearer auth, agent loop in Cells, and zero-secret egress.sock")
+
+    // ── 4. Codex CLI Live Isolation & End-to-End (commit, pr, agent loop) ────
+    var codexBinEnvBuf: [700]u8
+    let codexBinEnv = format(codexBinEnvBuf[..], "INU_CODEX_BIN={}/bin/codex", root) ?? ""
+    let codexEnv = [pathEnv, homeEnv, stateEnv, tmpEnv, xdgEnv, rootEnv, codexBinEnv]
+
+    let cxCommit = ["commit", "-C", repo, "--codex", "o3", "--effort", "high", "--dry-run", "--strict", "--verbose"]
+    let chCx1 = proc.start(inuBin, cxCommit[..], codexEnv[..], root, "", logOut, logOut)
+    if chCx1.err != 0 { return fail("codex-commit", "spawn failed") }
+    let (dCx1, rcCx1) = waitChild(chCx1.val, 10000)
+    let outCx1 = readFileStr(logOut, provLogBuf[..])
+    if !dCx1 || rcCx1 != 0 || !str.contains(outCx1, "feat(codex): update demo via codex") {
+        return fail("codex-commit-out", outCx1)
+    }
+    let cxLog = readFileStr(format(demoBuf[..], "{}/codex.log", root) ?? "", fileBuf[..])
+    if !str.contains(cxLog, "MODEL=o3") || !str.contains(cxLog, "CFG=model_reasoning_effort=high") || str.contains(cxLog, repo) {
+        return fail("codex-isolation-log", cxLog)
+    }
+    // Verify Codex temp cwd & outFile were both cleaned up after exit.
+    var pos = 0usize
+    let cxl = cxLog.bytes()
+    while pos < cxl.len {
+        var end = pos
+        while end < cxl.len && cxl[end] != 10u8 { end += 1 }
+        let ln = cxl[pos..end].as_str()
+        pos = end + 1
+        if str.starts_with(ln, "CWD=") && fs.exists(ln.bytes()[4..ln.len].as_str()) {
+            return fail("codex-cleanup-cwd", ln)
+        }
+        if str.starts_with(ln, "OUT=") && fs.exists(ln.bytes()[4..ln.len].as_str()) {
+            return fail("codex-cleanup-out", ln)
+        }
+    }
+
+    let cxPr = ["pr", "-C", repo, "--codex", "o3", "--head", "feat/pr-test", "--template=false", "--dry-run", "--strict"]
+    let chCx2 = proc.start(inuBin, cxPr[..], codexEnv[..], root, "", logOut, logOut)
+    if chCx2.err != 0 { return fail("codex-pr", "spawn failed") }
+    let (dCx2, rcCx2) = waitChild(chCx2.val, 10000)
+    if !dCx2 || rcCx2 != 0 || !str.contains(readFileStr(logOut, provLogBuf[..]), "Title: Add codex PR feature") {
+        return fail("codex-pr-out", readFileStr(logOut, provLogBuf[..]))
+    }
+
+    let cxAgent = ["-p", "read demo.kd", "--codex", "o3", "--json"]
+    let chCx3 = proc.start(inuBin, cxAgent[..], codexEnv[..], repo, "", logOut, logOut)
+    if chCx3.err != 0 { return fail("codex-agent", "spawn failed") }
+    let (dCx3, rcCx3) = waitChild(chCx3.val, 15000)
+    let outCx3 = readFileStr(logOut, provLogBuf[..])
+    var wsCxBuf: [64]u8
+    let wsCxSpan = json.Field(lastLine(outCx3.bytes()), b"workspace") ?? json.JsonSpan.{  }
+    let wsCx = (json.UnescapeString(lastLine(outCx3.bytes())[wsCxSpan.start..wsCxSpan.end], wsCxBuf[..]) ?? b"").as_str()
+    if wsCx.len > 0 {
+        let rmCx = ["cells", "ws", "rm", wsCx]
+        let _ = runInDir(root, rmCx[..], b"", auxBuf[..], &mut n)
+    }
+    if !dCx3 || rcCx3 != 0 || !str.contains(outCx3, "codex-cell-ok") {
+        return fail("codex-agent-out", outCx3)
+    }
+    pass("Codex CLI live isolation (empty 0700 ws, 0600 outFile, cleanup) for commit, pr, and Cells agent loop")
+
+    // ── 5. Claude Code CLI Live Isolation & End-to-End (commit, pr, agent) ───
+    var claudeBinEnvBuf: [700]u8
+    let claudeBinEnv = format(claudeBinEnvBuf[..], "INU_CLAUDE_BIN={}/bin/claude", root) ?? ""
+    let claudeEnv = [pathEnv, homeEnv, stateEnv, tmpEnv, xdgEnv, rootEnv, claudeBinEnv]
+
+    let clCommit = ["commit", "-C", repo, "--claude-code", "claude-sonnet-4", "--effort", "xhigh", "--dry-run", "--strict", "--verbose"]
+    let chCl1 = proc.start(inuBin, clCommit[..], claudeEnv[..], root, "", logOut, logOut)
+    if chCl1.err != 0 { return fail("claude-commit", "spawn failed") }
+    let (dCl1, rcCl1) = waitChild(chCl1.val, 10000)
+    let outCl1 = readFileStr(logOut, provLogBuf[..])
+    if !dCl1 || rcCl1 != 0 || !str.contains(outCl1, "feat(claude): update demo via claude") {
+        return fail("claude-commit-out", outCl1)
+    }
+    let clLog = readFileStr(format(demoBuf[..], "{}/claude.log", root) ?? "", fileBuf[..])
+    if !str.contains(clLog, "MODEL=claude-sonnet-4") || !str.contains(clLog, "EFFORT=max") || str.contains(clLog, repo) {
+        return fail("claude-isolation-log", clLog)
+    }
+    // Verify Claude temp cwd was cleaned up after exit.
+    var cpos = 0usize
+    let cll = clLog.bytes()
+    while cpos < cll.len {
+        var cend = cpos
+        while cend < cll.len && cll[cend] != 10u8 { cend += 1 }
+        let ln = cll[cpos..cend].as_str()
+        cpos = cend + 1
+        if str.starts_with(ln, "CWD=") && fs.exists(ln.bytes()[4..ln.len].as_str()) {
+            return fail("claude-cleanup-cwd", ln)
+        }
+    }
+
+    let clPr = ["pr", "-C", repo, "--claude", "claude-sonnet-4", "--head", "feat/pr-test", "--template=false", "--dry-run", "--strict"]
+    let chCl2 = proc.start(inuBin, clPr[..], claudeEnv[..], root, "", logOut, logOut)
+    if chCl2.err != 0 { return fail("claude-pr", "spawn failed") }
+    let (dCl2, rcCl2) = waitChild(chCl2.val, 10000)
+    if !dCl2 || rcCl2 != 0 || !str.contains(readFileStr(logOut, provLogBuf[..]), "Title: Add claude PR feature") {
+        return fail("claude-pr-out", readFileStr(logOut, provLogBuf[..]))
+    }
+
+    let clAgent = ["-p", "read demo.kd", "--claude", "claude-sonnet-4", "--json"]
+    let chCl3 = proc.start(inuBin, clAgent[..], claudeEnv[..], repo, "", logOut, logOut)
+    if chCl3.err != 0 { return fail("claude-agent", "spawn failed") }
+    let (dCl3, rcCl3) = waitChild(chCl3.val, 15000)
+    let outCl3 = readFileStr(logOut, provLogBuf[..])
+    var wsClBuf: [64]u8
+    let wsClSpan = json.Field(lastLine(outCl3.bytes()), b"workspace") ?? json.JsonSpan.{  }
+    let wsCl = (json.UnescapeString(lastLine(outCl3.bytes())[wsClSpan.start..wsClSpan.end], wsClBuf[..]) ?? b"").as_str()
+    if wsCl.len > 0 {
+        let rmCl = ["cells", "ws", "rm", wsCl]
+        let _ = runInDir(root, rmCl[..], b"", auxBuf[..], &mut n)
+    }
+    if !dCl3 || rcCl3 != 0 || !str.contains(outCl3, "claude-cell-ok") {
+        return fail("claude-agent-out", outCl3)
+    }
+    pass("Claude Code CLI live isolation (empty 0700 ws, --effort xhigh->max, cleanup) for commit, pr, and Cells agent loop")
+    return true
+}

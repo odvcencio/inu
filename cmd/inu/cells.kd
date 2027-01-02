@@ -508,7 +508,7 @@ func result(t: &Task, space: str, rc: i32, data: []u8, report: bool) -> i32 uses
     return rc
 }
 
-func runTask(cfg: &Config, t: &Task) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, /proc:exec, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+func runTask(cfg: &Config, t: &Task) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, /proc:exec, /rand:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     var dirBuf: [512]u8
     let dir = privateDir(dirBuf[..])
     if dir.len == 0 {
@@ -538,7 +538,7 @@ func runTask(cfg: &Config, t: &Task) -> i32 uses /net:rw, /env:ro, /io/stdin:ro,
         fs.unlink(c.adapter)
         fs.unlink(c.kudaBin)
     }
-    let external = cfg.backend == "--stdio" || cfg.backend == "--local"
+    let external = isExternalBackend(cfg.backend)
     if !external && !stageDriver(cfg.driver, c.adapter) {
         return failUsage("cannot stage executable adapter")
     }
