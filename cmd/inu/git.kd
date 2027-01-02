@@ -556,6 +556,18 @@ func isProtectedBranch(branch: str) -> bool {
     return branch == "main" || branch == "master"
 }
 
+func validGitRefArg(s: str) -> bool {
+    if s.len == 0 || s.len > 256 || str.starts_with(s, "-") {
+        return false
+    }
+    for c in s.bytes() {
+        if c <= 32u8 || c == 127u8 {
+            return false
+        }
+    }
+    return true
+}
+
 // Parse NUL-delimited file list (git diff -z --name-only) into string slices
 // backed by namesBuf (preserving whitespace and special characters in filenames).
 func parseNulPathList(raw: []u8, mut out: []mut str) -> usize {

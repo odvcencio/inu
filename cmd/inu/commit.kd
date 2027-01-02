@@ -1205,6 +1205,10 @@ func runCommitSquash(opts: &CommitOpts) -> i32 uses /net:rw, /env:ro, /io/stdin:
     if opts.pathsLen > 0 || opts.posFilesLen > 0 || opts.exclusive {
         return failUsage("--squash cannot be combined with --paths, files, or --exclusive")
     }
+    if !opts.dryRun && opts.push && !opts.forceWithLease {
+        eprintln("inu commit: squash rewrites history; refusing --push without --force-with-lease")
+        return 1
+    }
     if !gitWorkingTreeClean(opts.dir) {
         eprintln("inu commit: refusing --squash: working tree has uncommitted changes; commit or stash first")
         return 1
@@ -1400,6 +1404,9 @@ func commitCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:
         } else if flag == "--split-plan" {
             opts.splitPlan = v
         } else if flag == "--squash" {
+            if !validGitRefArg(v) {
+                return failUsage("invalid --squash ref (must not start with '-' or contain whitespace)")
+            }
             opts.squashBase = v
         } else if flag == "--from-session" {
             opts.fromSession = v

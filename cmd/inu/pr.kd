@@ -222,6 +222,36 @@ func flushVerbatimSection(curKind: usize, curHead: []u8, curBodyLen: usize, pool
     prAuthorSecsLen += 1
 }
 
+func updateFenceState(trimmedLine: []u8, inFence: &mut bool, fenceChar: &mut u8, fenceLen: &mut usize) -> bool {
+    if trimmedLine.len < 3 {
+        return false
+    }
+    let ch = trimmedLine[0]
+    if ch != 96u8 && ch != 126u8 {
+        return false
+    }
+    var cnt = 0usize
+    while cnt < trimmedLine.len && trimmedLine[cnt] == ch {
+        cnt += 1
+    }
+    if cnt < 3 {
+        return false
+    }
+    if !*inFence {
+        *inFence = true
+        *fenceChar = ch
+        *fenceLen = cnt
+        return true
+    }
+    if ch == *fenceChar && cnt >= *fenceLen && cnt == trimmedLine.len {
+        *inFence = false
+        *fenceChar = 0
+        *fenceLen = 0
+        return true
+    }
+    return false
+}
+
 func extractVerbatimSectionsFromNote(clean: []u8, poolPos: &mut usize) {
     var pos = 0usize
     var inSec = false
@@ -231,6 +261,8 @@ func extractVerbatimSectionsFromNote(clean: []u8, poolPos: &mut usize) {
     var curHeadLen = 0usize
     var curBodyLen = 0usize
     var inFence = false
+    var fenceChar = 0u8
+    var fenceLen = 0usize
 
     while pos < clean.len {
         var end = pos
@@ -241,16 +273,14 @@ func extractVerbatimSectionsFromNote(clean: []u8, poolPos: &mut usize) {
         pos = if end < clean.len { end + 1 } else { clean.len }
 
         let trimmedLine = text.TrimAscii(line)
-        if trimmedLine.len >= 3 && trimmedLine[0] == 96u8 && trimmedLine[1] == 96u8 && trimmedLine[2] == 96u8 {
-            inFence = !inFence
-        }
+        let isFence = updateFenceState(trimmedLine, &mut inFence, &mut fenceChar, &mut fenceLen)
 
         var isBoundary = false
         var newKind = -1i32
         var newLvl = 0usize
         var newHead = ""
 
-        if !inFence {
+        if !isFence && !inFence {
             let (lvl, htxt) = parseAtxHeadingLine(line)
             if lvl > 0 {
                 if inSec && curLvl > 0 && lvl > curLvl {
@@ -313,6 +343,8 @@ func parsePrTemplateText(tmpl: []u8) {
     prTemplateCheckCount = 0
     var pos = 0usize
     var inFence = false
+    var fenceChar = 0u8
+    var fenceLen = 0usize
     while pos < tmpl.len {
         var end = pos
         while end < tmpl.len && tmpl[end] != 10u8 {
@@ -320,11 +352,7 @@ func parsePrTemplateText(tmpl: []u8) {
         }
         let line = text.TrimAscii(tmpl[pos..end])
         pos = end + 1
-        if line.len >= 3 && line[0] == 96u8 && line[1] == 96u8 && line[2] == 96u8 {
-            inFence = !inFence
-            continue
-        }
-        if inFence {
+        if updateFenceState(line, &mut inFence, &mut fenceChar, &mut fenceLen) || inFence {
             continue
         }
         let (lvl, htxt) = parseAtxHeadingLine(line)
@@ -398,22 +426,32 @@ func validateBodyAgainstTemplate(body: []u8) -> (bool, str) {
     if prTemplateHeadingCount == 0 && prTemplateCheckCount == 0 {
         return (true, "")
     }
-    // Every template heading must appear as a Markdown heading in the body (case-insensitive).
+    // Every template heading must appear as a Markdown heading outside code fences
+    // (case-insensitive; PR_SEC_TESTING synonyms Testing / Test plan / Tests match each other).
     for hi in 0..prTemplateHeadingCount {
         var wantLow: [128]u8
         let want = asciiLowerInto(prTemplateHeadings[hi][0..prTemplateHeadingLens[hi]].as_str(), wantLow[..])
+        let wantKind = classifyVerbatimHeading(want)
         var found = false
         var pos = 0usize
+        var inFence = false
+        var fenceChar = 0u8
+        var fenceLen = 0usize
         while pos < body.len {
             var end = pos
             while end < body.len && body[end] != 10u8 {
                 end += 1
             }
-            let (lvl, htxt) = parseAtxHeadingLine(text.TrimAscii(body[pos..end]))
+            let trimmed = text.TrimAscii(body[pos..end])
             pos = end + 1
+            if updateFenceState(trimmed, &mut inFence, &mut fenceChar, &mut fenceLen) || inFence {
+                continue
+            }
+            let (lvl, htxt) = parseAtxHeadingLine(trimmed)
             if lvl > 0 {
                 var gotLow: [128]u8
-                if asciiLowerInto(htxt, gotLow[..]) == want {
+                let got = asciiLowerInto(htxt, gotLow[..])
+                if got == want || (wantKind == (PR_SEC_TESTING as i32) && classifyVerbatimHeading(got) == (PR_SEC_TESTING as i32)) {
                     found = true
                     break
                 }
@@ -423,18 +461,25 @@ func validateBodyAgainstTemplate(body: []u8) -> (bool, str) {
             return (false, "body is missing a required heading from the repository pull request template")
         }
     }
-    // Every template checklist item must appear on a checkbox line (`- [ ]`/`- [x]`/`* [ ]`/`* [x]`).
+    // Every template checklist item must appear on a checkbox line outside code fences.
     for ci in 0..prTemplateCheckCount {
         let item = prTemplateChecks[ci][0..prTemplateCheckLens[ci]].as_str()
         var foundItem = false
         var pos = 0usize
+        var inFence = false
+        var fenceChar = 0u8
+        var fenceLen = 0usize
         while pos < body.len {
             var end = pos
             while end < body.len && body[end] != 10u8 {
                 end += 1
             }
-            let ls = text.TrimAscii(body[pos..end]).as_str()
+            let trimmed = text.TrimAscii(body[pos..end])
             pos = end + 1
+            if updateFenceState(trimmed, &mut inFence, &mut fenceChar, &mut fenceLen) || inFence {
+                continue
+            }
+            let ls = trimmed.as_str()
             let isBox = str.starts_with(ls, "- [ ] ") || str.starts_with(ls, "- [x] ") ||
                 str.starts_with(ls, "- [X] ") || str.starts_with(ls, "* [ ] ") ||
                 str.starts_with(ls, "* [x] ") || str.starts_with(ls, "* [X] ")
@@ -494,6 +539,9 @@ func stripMarkdownSection(body: []u8, targetLower: str, mut dst: []mut u8) -> us
     var pos = 0usize
     var skipping = false
     var skipLvl = 0usize
+    var inFence = false
+    var fenceChar = 0u8
+    var fenceLen = 0usize
     while pos < body.len {
         var end = pos
         while end < body.len && body[end] != 10u8 {
@@ -501,19 +549,23 @@ func stripMarkdownSection(body: []u8, targetLower: str, mut dst: []mut u8) -> us
         }
         let line = body[pos..end]
         pos = end + 1
-        let (lvl, htxt) = parseAtxHeadingLine(text.TrimAscii(line))
-        if lvl > 0 {
-            var lb: [128]u8
-            let low = asciiLowerInto(htxt, lb[..])
-            if skipping {
-                if lvl <= skipLvl {
-                    skipping = false
+        let trimmed = text.TrimAscii(line)
+        let isFence = updateFenceState(trimmed, &mut inFence, &mut fenceChar, &mut fenceLen)
+        if !isFence && !inFence {
+            let (lvl, htxt) = parseAtxHeadingLine(trimmed)
+            if lvl > 0 {
+                var lb: [128]u8
+                let low = asciiLowerInto(htxt, lb[..])
+                if skipping {
+                    if lvl <= skipLvl {
+                        skipping = false
+                    }
                 }
-            }
-            if !skipping && low == targetLower {
-                skipping = true
-                skipLvl = lvl
-                continue
+                if !skipping && low == targetLower {
+                    skipping = true
+                    skipLvl = lvl
+                    continue
+                }
             }
         }
         if !skipping {
@@ -841,8 +893,14 @@ func prCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, 
         if flag == "-C" || flag == "--dir" {
             opts.dir = v
         } else if flag == "--base" {
+            if !validGitRefArg(v) {
+                return failUsage("invalid --base branch (must not start with '-' or contain whitespace)")
+            }
             opts.base = v
         } else if flag == "--head" {
+            if !validGitRefArg(v) {
+                return failUsage("invalid --head branch (must not start with '-' or contain whitespace)")
+            }
             opts.head = v
         } else if flag == "--diff-budget" {
             let k = json.ReadU64(v.bytes()) ?? 0u64
@@ -921,6 +979,10 @@ func prCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, 
 
     if opts.bodyFile.len > 0 && opts.contextFilesLen > 0 {
         return failUsage("--body-file posts the file as-is and cannot be combined with --context-file")
+    }
+    if opts.title.len > 0 && containsSecretPattern(opts.title.bytes()) {
+        eprintln("inu pr: blocked — --title contains a secret or private-key pattern")
+        return 1
     }
     if opts.dir.len > 0 && (!fs.exists(opts.dir) || ((fs.mode(opts.dir) ?? 0usize) & MODE_TYPE_MASK) != MODE_DIR) {
         return failUsage("-C/--dir must be an existing directory")
@@ -1091,6 +1153,10 @@ func prCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, 
             if trimmed.len == 0 {
                 continue
             }
+            if containsSecretPattern(trimmed) {
+                eprintln("inu pr: blocked — --context-file '{}' contains a secret or private-key pattern", cpath)
+                return 1
+            }
             extractVerbatimSectionsFromNote(trimmed, &mut poolPos)
             let _ = notesWb.Append("--- Note: ")
             let _ = notesWb.Append(cpath)
@@ -1234,6 +1300,11 @@ func prCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, 
         }
         finalTitle = if opts.title.len > 0 { opts.title } else { genTitle }
         finalBody = merged.as_str()
+    }
+
+    if containsSecretPattern(finalTitle.bytes()) || containsSecretPattern(finalBody.bytes()) {
+        eprintln("inu pr: blocked — final PR title or body contains a secret or private-key pattern")
+        return 1
     }
 
     let formattedFile = formatPrFileText(finalTitle, finalBody, prOutputFmtBuf[..])

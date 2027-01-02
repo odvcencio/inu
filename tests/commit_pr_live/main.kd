@@ -153,7 +153,7 @@ func maybeRunMockRole(argc: usize) -> (bool, i32) uses /io/stdin:ro, /io/stdout:
 
     if role == "harness-pr-breaking" {
         let _ = readStdinAll(stdinBuf[..])
-        println("{\"title\":\"Update docs guide\",\"body\":\"## Summary\\nUpdates `docs/guide.md`.\\n\\n## Breaking Changes\\nReworded paragraph.\\n\"}")
+        println("{\"title\":\"Update docs guide\",\"body\":\"## Summary\\nUpdates `docs/guide.md`.\\n\\n## Breaking Changes\\n```sh\\n# comment inside fence\\necho hi\\n```\\nLEAKED_BREAKING_LINE\\n\"}")
         return (true, 0)
     }
 
@@ -594,6 +594,23 @@ func runOfflineSuite() -> bool uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, 
         return fail("squash-dry-restore", "HEAD was not restored after --squash --dry-run")
     }
 
+    // --squash --push --yes WITHOUT --force-with-lease MUST refuse upfront WITHOUT mutating HEAD!
+    let sqNoLease = [inuBin, "commit", "-C", repo, "--harness", hOk, "--squash", "main", "--yes", "--push"]
+    if runInDir(root, sqNoLease[..], b"", outBuf[..], &mut n) == 0 {
+        return fail("squash-no-lease", "expected --squash --push without --force-with-lease to fail")
+    }
+    var afterNoLeaseBuf: [128]u8
+    let _ = runGit(repo, revHead[..], afterNoLeaseBuf[..], &mut ln)
+    if text.TrimAscii(afterNoLeaseBuf[0..ln]).as_str() != origSha {
+        return fail("squash-no-lease-head-mutated", "HEAD was mutated before refusing missing --force-with-lease")
+    }
+
+    // Leading '-' in --squash ref rejected fail-closed.
+    let sqBadRef = [inuBin, "commit", "-C", repo, "--harness", hOk, "--squash", "--all", "--dry-run"]
+    if runInDir(root, sqBadRef[..], b"", outBuf[..], &mut n) == 0 {
+        return fail("squash-bad-ref", "expected leading '-' --squash ref to fail")
+    }
+
     // Real squash + push with --force-with-lease -> 1 commit ahead of main.
     let sqReal = [inuBin, "commit", "-C", repo, "--harness", hOk, "--squash", "main", "--yes", "--push", "--force-with-lease", "--strict"]
     if runInDir(root, sqReal[..], b"", outBuf[..], &mut n) != 0 {
@@ -668,6 +685,27 @@ func runOfflineSuite() -> bool uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, 
     let prBadNote = [inuBin, "pr", "-C", repo, "--harness", hPrOk, "--head", "feat/pr-test", "--context-file", badNote, "--dry-run"]
     if runInDir(root, prBadNote[..], b"", outBuf[..], &mut n) == 0 {
         return fail("pr-unclosed-comment", "expected unclosed <!-- to fail")
+    }
+
+    // Secret pattern inside --context-file verbatim section MUST fail closed before model call!
+    var secNoteBuf: [640]u8
+    let secNote = format(secNoteBuf[..], "{}/secret-note.md", root) ?? ""
+    let _ = writeFile(secNote, b"## Testing\n- token ghp_1234567890abcdef1234567890abcdef1234\n")
+    let prSecNote = [inuBin, "pr", "-C", repo, "--harness", hPrOk, "--head", "feat/pr-test", "--context-file", secNote, "--dry-run", "--strict"]
+    if runInDir(root, prSecNote[..], b"", outBuf[..], &mut n) == 0 {
+        return fail("pr-secret-context-file", "expected secret in --context-file to be blocked")
+    }
+
+    // Secret pattern inside --title override MUST fail closed!
+    let prSecTitle = [inuBin, "pr", "-C", repo, "--harness", hPrOk, "--head", "feat/pr-test", "--title", "Leaks ghp_1234567890abcdef1234567890abcdef1234", "--dry-run"]
+    if runInDir(root, prSecTitle[..], b"", outBuf[..], &mut n) == 0 {
+        return fail("pr-secret-title", "expected secret in --title to be blocked")
+    }
+
+    // Leading '-' in --base / --head rejected fail-closed.
+    let prBadBase = [inuBin, "pr", "-C", repo, "--harness", hPrOk, "--base", "-evil", "--head", "feat/pr-test", "--dry-run"]
+    if runInDir(root, prBadBase[..], b"", outBuf[..], &mut n) == 0 {
+        return fail("pr-bad-base", "expected leading '-' --base to fail")
     }
 
     // --strict blocks ungrounded PR and writes NOTHING to --output.
@@ -779,8 +817,9 @@ func runOfflineSuite() -> bool uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, 
     if runInDir(root, prBreakAuto[..], b"", outBuf[..], &mut n) != 0 {
         return fail("pr-breaking-auto", outBuf[0..n].as_str())
     }
-    if str.contains(outBuf[0..n].as_str(), "## Breaking Changes") || !str.contains(outBuf[0..n].as_str(), "dropped Breaking Changes section") {
-        return fail("pr-breaking-auto", outBuf[0..n].as_str())
+    let brOut = outBuf[0..n].as_str()
+    if str.contains(brOut, "## Breaking Changes") || str.contains(brOut, "LEAKED_BREAKING_LINE") || str.contains(brOut, "```") || !str.contains(brOut, "dropped Breaking Changes section") {
+        return fail("pr-breaking-auto", brOut)
     }
     pass("pr --template validation, --body-file round-trip, --breaking=auto, mock gh create/edit/--no-update (0600)")
     return true

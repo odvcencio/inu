@@ -253,6 +253,39 @@ test "PR template parser and validator require headings and checkbox items" {
     let noCheckbox = b"## Summary\nAdded feature.\n\n## Testing\nUnit tests pass and Lint passes.\n"
     let (okNC, _) = validateBodyAgainstTemplate(noCheckbox)
     assert(!okNC)
+
+    // Heading/checkbox inside fenced code block must NOT satisfy template requirements.
+    let fencedFake = b"## Summary\nAdded feature.\n```md\n## Testing\n- [x] Unit tests pass\n- [x] Lint passes\n```\n"
+    let (okFF, _) = validateBodyAgainstTemplate(fencedFake)
+    assert(!okFF)
+
+    // Testing synonym heading ("## Test Plan") satisfies template requiring "## Testing".
+    let synBody = b"## Summary\nAdded feature.\n\n## Test Plan\n- [x] Unit tests pass\n- [x] Lint passes\n"
+    let (okSyn, _) = validateBodyAgainstTemplate(synBody)
+    assert(okSyn)
+}
+
+test "stripMarkdownSection respects backtick and tilde fences and validGitRefArg rejects leading dashes" {
+    let fencedBody = b"## Summary\nKeep me.\n\n## Breaking Changes\nIntro.\n```sh\n# shell comment inside fence\necho hi\n```\nLEAKED_BREAKING_LINE\n~~~bash\n# tilde comment\n~~~\nSTILL_BREAKING\n\n## Notes\nKeep notes.\n"
+    var strippedBuf: [4096]u8
+    let sn = stripMarkdownSection(fencedBody, "breaking changes", strippedBuf[..])
+    let stripped = strippedBuf[0..sn].as_str()
+    assert(str.contains(stripped, "## Summary"))
+    assert(str.contains(stripped, "## Notes"))
+    assert(!str.contains(stripped, "Breaking Changes"))
+    assert(!str.contains(stripped, "LEAKED_BREAKING_LINE"))
+    assert(!str.contains(stripped, "STILL_BREAKING"))
+    assert(!str.contains(stripped, "```"))
+    assert(!str.contains(stripped, "~~~"))
+
+    assert(validGitRefArg("main"))
+    assert(validGitRefArg("origin/main"))
+    assert(validGitRefArg("HEAD~1"))
+    assert(validGitRefArg("feat/v0.7-commit-pr"))
+    assert(!validGitRefArg(""))
+    assert(!validGitRefArg("-main"))
+    assert(!validGitRefArg("--upload-pack=evil"))
+    assert(!validGitRefArg("bad ref"))
 }
 
 test "PR file round-trip, breaking policy, and groundedness checker" {
