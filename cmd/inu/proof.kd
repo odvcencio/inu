@@ -1,0 +1,1902 @@
+pkg main
+
+import (
+    std.crypto
+    std.fs as stdfs
+    std.hex
+    std.json
+    std.text
+)
+
+const (
+    MAX_CAPS: usize = 64
+    MAX_DIFF_SCOPES: usize = 32
+    MAX_PROOF_PKGS: usize = 16
+)
+
+struct CapSet {
+    items: [64][64]u8,
+    lens: [64]usize,
+    count: usize,
+}
+
+struct ProofReceipt {
+    valid: bool,
+    ok: bool,
+    baseRef: [128]u8,
+    baseRefLen: usize,
+    maxCapDelta: [16]u8,
+    maxCapDeltaLen: usize,
+    capDeltaOk: bool,
+    baseCaps: CapSet,
+    candCaps: CapSet,
+    addedCaps: CapSet,
+    removedCaps: CapSet,
+    verifyRequired: bool,
+    verifyRan: bool,
+    verifyOk: bool,
+    verifyBlocksTotal: u64,
+    provedBlocks: u64,
+    provedInvariants: u64,
+    zeroAllocRequired: bool,
+    zeroAllocOk: bool,
+    allocatingFns: u64,
+    diffScopeOk: bool,
+    changedCount: usize,
+    outOfScopeCount: usize,
+    egressTapeSha: [64]u8,
+    egressTapeShaLen: usize,
+    costMicros: i64,
+    digest: [72]u8,
+    digestLen: usize,
+    failReason: [256]u8,
+    failReasonLen: usize,
+}
+
+struct VerifyPatchOpts {
+    dir: str,
+    baseRef: str,
+    headRef: str,
+    staged: bool,
+    maxCapDelta: str,
+    requireVerify: bool,
+    requireZeroAlloc: bool,
+    diffScopes: [32]str,
+    diffScopesLen: usize,
+    pkgs: [16]str,
+    pkgsLen: usize,
+    egressTape: str,
+    reportJson: bool,
+}
+
+var proofOutBuf: [524288]u8
+var proofAuxBuf: [262144]u8
+var proofJsonBuf: [131072]u8
+var proofChangedRawBuf: [131072]u8
+var proofUntrackedRawBuf: [65536]u8
+var proofChangedList: [512]str
+var proofOutOfScopeList: [512]str
+var proofPkgBuf: [16][256]u8
+var proofPkgLens: [16]usize
+var proofReceiptScratch: ProofReceipt
+var proofTrailerBuf: [2048]u8
+var proofEvidenceBuf: [8192]u8
+var proofFileReadBuf: [131072]u8
+var proofWsDiffBuf: [65536]u8
+var proofWsChangedBuf: [128][256]u8
+var proofWsChangedLens: [128]usize
+var proofWsChangedStrs: [128]str
+var proofDirListBuf: [16384]u8
+var proofVerifyScanBuf: [65536]u8
+var proofCapPolReadBuf: [16384]u8
+var proofPolScratch: [8192]u8
+var proofAddedTmp: CapSet
+var proofRemovedTmp: CapSet
+var proofPkgBaseTmp: CapSet
+var proofPkgCandTmp: CapSet
+var proofScanQueue: [128][256]u8
+var proofScanQLens: [128]usize
+var proofScanQDepth: [128]u32
+
+func verifyPatchUsage() uses /io/stdout:wo {
+    println("""
+        inu verify-patch [options]
+
+        Verify a Kuda patch against capability-delta, formal verification,
+        zero-allocation, and diff-scope gates, emitting an inu.proof/v1 receipt.
+
+        Options:
+          -C, --dir DIR                  Run against git repository DIR
+          --base REF                     Base git ref to compare against (default: HEAD)
+          --staged                       Verify staged index instead of working tree
+          --pkg PATH                     Explicit Kuda package/file path (repeatable; auto-detected if omitted)
+          --max-cap-delta MODE           none | allow-ro | any (default: none)
+          --require-verify               Require `kuda verify --json` ok=true
+          --require-zero-alloc           Require `kuda build --facts` allocates=false on all functions
+          --diff-scope GLOB              Allowed changed-file glob pattern (repeatable; supports *, **, ?)
+          --egress-tape PATH             Bind SHA-256 of a k8d egress tape into the receipt
+          --json                         Emit full inu.proof/v1 JSON receipt on stdout
+        """)
+}
+
+// ── Validators & Glob Matcher ────────────────────────────────────────────────
+
+func validMaxCapDelta(s: str) -> bool {
+    return s == "none" || s == "allow-ro" || s == "any"
+}
+
+func validDiffScopeGlob(s: str) -> bool {
+    if s.len == 0 || s.len > 256 || s.bytes()[0] == 47u8 {
+        return false
+    }
+    if str.contains(s, "..") {
+        return false
+    }
+    for c in s.bytes() {
+        if c < 32u8 || c == 127u8 {
+            return false
+        }
+    }
+    return text.ValidUTF8(s.bytes())
+}
+
+func globMatchRec(pat: []u8, pi: usize, s: []u8, si: usize, depth: usize) -> bool {
+    if depth > 64 {
+        return false
+    }
+    var p = pi
+    var i = si
+    while p < pat.len {
+        if p + 1 < pat.len && pat[p] == 42u8 && pat[p + 1] == 42u8 {
+            // Collapse consecutive '*' and optional following '/'.
+            while p < pat.len && pat[p] == 42u8 {
+                p += 1
+            }
+            if p < pat.len && pat[p] == 47u8 {
+                // '**/rest' matches zero segments ('rest') OR any prefix + '/rest'.
+                if globMatchRec(pat, p + 1, s, i, depth + 1) {
+                    return true
+                }
+                var k = i
+                while k < s.len {
+                    if s[k] == 47u8 && globMatchRec(pat, p + 1, s, k + 1, depth + 1) {
+                        return true
+                    }
+                    k += 1
+                }
+                return false
+            }
+            if p == pat.len {
+                return true
+            }
+            var k = i
+            while k <= s.len {
+                if globMatchRec(pat, p, s, k, depth + 1) {
+                    return true
+                }
+                k += 1
+            }
+            return false
+        }
+        if pat[p] == 42u8 {
+            // Single '*' matches any sequence without '/'.
+            p += 1
+            if globMatchRec(pat, p, s, i, depth + 1) {
+                return true
+            }
+            var k = i
+            while k < s.len && s[k] != 47u8 {
+                k += 1
+                if globMatchRec(pat, p, s, k, depth + 1) {
+                    return true
+                }
+            }
+            return false
+        }
+        if i >= s.len {
+            return false
+        }
+        if pat[p] == 63u8 {
+            if s[i] == 47u8 {
+                return false
+            }
+            p += 1
+            i += 1
+            continue
+        }
+        if pat[p] != s[i] {
+            return false
+        }
+        p += 1
+        i += 1
+    }
+    return i == s.len
+}
+
+func globMatch(pattern: str, path: str) -> bool {
+    if !validDiffScopeGlob(pattern) || path.len == 0 {
+        return false
+    }
+    return globMatchRec(pattern.bytes(), 0, path.bytes(), 0, 0)
+}
+
+func matchesAnyDiffScope(path: str, scopes: []str) -> bool {
+    if scopes.len == 0 {
+        return true
+    }
+    for sc in scopes {
+        if globMatch(sc, path) {
+            return true
+        }
+    }
+    return false
+}
+
+// ── Capability Set & Parsers ─────────────────────────────────────────────────
+
+func capSetContains(set: &CapSet, capStr: str) -> bool {
+    for i in 0..set.count {
+        if set.items[i][0..set.lens[i]].as_str() == capStr {
+            return true
+        }
+    }
+    return false
+}
+
+func capSetAdd(set: &mut CapSet, capStr: str) {
+    if capStr.len == 0 || capStr.len > 64 || set.count >= MAX_CAPS {
+        return
+    }
+    if capSetContains(set, capStr) {
+        return
+    }
+    let idx = set.count
+    set.lens[idx] = copyInto(set.items[idx][..], capStr.bytes())
+    set.count += 1
+    // Keep lexicographically sorted via insertion step.
+    var j = idx
+    while j > 0 && cmpByteSlices(set.items[j - 1][0..set.lens[j - 1]], set.items[j][0..set.lens[j]]) > 0 {
+        let tmpItem = set.items[j - 1]
+        let tmpLen = set.lens[j - 1]
+        set.items[j - 1] = set.items[j]
+        set.lens[j - 1] = set.lens[j]
+        set.items[j] = tmpItem
+        set.lens[j] = tmpLen
+        j -= 1
+    }
+}
+
+func isSafeReadOnlyCap(capStr: str) -> bool {
+    if !str.ends_with(capStr, ":ro") {
+        return false
+    }
+    if str.starts_with(capStr, "/net") || str.starts_with(capStr, "/proc") {
+        return false
+    }
+    return true
+}
+
+func addCapArrayToSet(arrSpan: []u8, out: &mut CapSet) {
+    if arrSpan.len == 0 {
+        return
+    }
+    let itOpt = json.NewArrIter(arrSpan)
+    if itOpt.err != 0 {
+        return
+    }
+    var it = itOpt ?? json.ArrIter.{  }
+    var capBuf: [128]u8
+    while it.pos < it.data.len {
+        let item = it.Next() ?? b""
+        let (ok, s) = unescapeJsonStr(item, capBuf[..])
+        if ok && s.len > 0 {
+            capSetAdd(out, s)
+        }
+    }
+}
+
+// Parse `kuda explain --caps --json` output into a sorted unique CapSet.
+func parseExplainCapsJson(data: []u8, out: &mut CapSet) -> bool {
+    let trimmed = text.TrimAscii(data)
+    if trimmed.len < 2 || trimmed[0] != 123u8 {
+        return false
+    }
+    let capsArr = value(trimmed, "capabilities")
+    let cgArr = value(trimmed, "call_graph")
+    if capsArr.len == 0 && cgArr.len == 0 {
+        return false
+    }
+    if capsArr.len > 0 {
+        let itOpt = json.NewArrIter(capsArr)
+        if itOpt.err != 0 {
+            return false
+        }
+        var it = itOpt ?? json.ArrIter.{  }
+        while it.pos < it.data.len {
+            let entry = it.Next() ?? b""
+            if entry.len == 0 {
+                break
+            }
+            addCapArrayToSet(value(entry, "uses"), out)
+        }
+    }
+    if cgArr.len > 0 {
+        let cgOpt = json.NewArrIter(cgArr)
+        if cgOpt.err == 0 {
+            var it = cgOpt ?? json.ArrIter.{  }
+            while it.pos < it.data.len {
+                let entry = it.Next() ?? b""
+                if entry.len == 0 {
+                    break
+                }
+                addCapArrayToSet(value(entry, "declared_uses"), out)
+                addCapArrayToSet(value(entry, "transitive_uses"), out)
+            }
+        }
+    }
+    return true
+}
+
+func computeCapDelta(
+    base: &CapSet,
+    cand: &CapSet,
+    mode: str,
+    added: &mut CapSet,
+    removed: &mut CapSet,
+) -> bool {
+    *added = CapSet.{  }
+    *removed = CapSet.{  }
+    for i in 0..cand.count {
+        let c = cand.items[i][0..cand.lens[i]].as_str()
+        if !capSetContains(base, c) {
+            capSetAdd(added, c)
+        }
+    }
+    for i in 0..base.count {
+        let c = base.items[i][0..base.lens[i]].as_str()
+        if !capSetContains(cand, c) {
+            capSetAdd(removed, c)
+        }
+    }
+    if mode == "any" {
+        return true
+    }
+    if mode == "none" {
+        return added.count == 0
+    }
+    if mode == "allow-ro" {
+        for i in 0..added.count {
+            let c = added.items[i][0..added.lens[i]].as_str()
+            if !isSafeReadOnlyCap(c) {
+                return false
+            }
+        }
+        return true
+    }
+    return false
+}
+
+// Parse `kuda verify --json` output.
+func parseKudaVerifyJson(
+    data: []u8,
+    okOut: &mut bool,
+    totalOut: &mut u64,
+    provedOut: &mut u64,
+    invOut: &mut u64,
+) -> bool {
+    *okOut = false
+    *totalOut = 0
+    *provedOut = 0
+    *invOut = 0
+    let trimmed = text.TrimAscii(data)
+    if trimmed.len < 2 || trimmed[0] != 123u8 {
+        return false
+    }
+    let okSpan = value(trimmed, "ok")
+    if okSpan.len == 0 {
+        return false
+    }
+    *okOut = okSpan.as_str() == "true"
+    let blocksSpan = value(trimmed, "verify_blocks")
+    if blocksSpan.len > 0 {
+        let itOpt = json.NewArrIter(blocksSpan)
+        if itOpt.err != 0 {
+            return false
+        }
+        var it = itOpt ?? json.ArrIter.{  }
+        var stBuf: [32]u8
+        while it.pos < it.data.len {
+            let blk = it.Next() ?? b""
+            if blk.len == 0 {
+                break
+            }
+            *totalOut += 1
+            let (okSt, stStr) = unescapeJsonStr(value(blk, "status"), stBuf[..])
+            if okSt && stStr == "PROVED" {
+                *provedOut += 1
+            }
+            let pCnt = json.ReadU64(value(blk, "proved")) ?? 0u64
+            *invOut += pCnt
+        }
+    }
+    return true
+}
+
+// Parse `kuda build --facts` JSON and count functions with `"allocates": true`.
+func parseKudaFactsZeroAlloc(data: []u8, allocFnsOut: &mut u64) -> bool {
+    *allocFnsOut = 0
+    let trimmed = text.TrimAscii(data)
+    if trimmed.len < 2 || trimmed[0] != 123u8 {
+        return false
+    }
+    let fnsSpan = value(trimmed, "functions")
+    let itOpt = json.NewArrIter(fnsSpan)
+    if fnsSpan.len == 0 || itOpt.err != 0 {
+        return false
+    }
+    var it = itOpt ?? json.ArrIter.{  }
+    while it.pos < it.data.len {
+        let fnObj = it.Next() ?? b""
+        if fnObj.len == 0 {
+            break
+        }
+        if value(fnObj, "allocates").as_str() == "true" {
+            *allocFnsOut += 1
+        }
+    }
+    return true
+}
+
+func isLowerHex64(b: []u8) -> bool {
+    if b.len != 64 {
+        return false
+    }
+    for i in 0..64usize {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+        if !ok {
+            return false
+        }
+    }
+    return true
+}
+
+func findLastBytes(haystack: []u8, needle: []u8) -> i64 {
+    if needle.len == 0 || haystack.len < needle.len {
+        return -1
+    }
+    var found = -1i64
+    for i in 0..haystack.len - needle.len + 1 {
+        var ok = true
+        for j in 0..needle.len {
+            if haystack[i + j] != needle[j] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            found = i as i64
+        }
+    }
+    return found
+}
+
+// Derive deterministic cells.policy/v1 JSON directly from declared Kuda uses,
+// matching `cells 0.11.0` (`runtime/policy.kd`) canonical cap_flags and policy_sha256.
+func deriveCellsPolicyJsonFromCaps(caps: &CapSet, mut dst: []mut u8) -> []u8 {
+    // Copy & lexicographically sort declared uses for deterministic hashing.
+    var sorted = *caps
+    for i in 1..sorted.count {
+        var keyItem: [64]u8
+        let keyLen = sorted.lens[i]
+        for k in 0..keyLen { keyItem[k] = sorted.items[i][k] }
+        var j = i
+        while j > 0 && cmpByteSlices(sorted.items[j - 1][0..sorted.lens[j - 1]], keyItem[0..keyLen]) > 0 {
+            let prevLen = sorted.lens[j - 1]
+            for k in 0..prevLen { sorted.items[j][k] = sorted.items[j - 1][k] }
+            sorted.lens[j] = prevLen
+            j -= 1
+        }
+        for k in 0..keyLen { sorted.items[j][k] = keyItem[k] }
+        sorted.lens[j] = keyLen
+    }
+
+    var allowNet = false
+    var allowWrite = false
+    var allowExec = false
+    var allowEnv = false
+    for i in 0..sorted.count {
+        let u = sorted.items[i][0..sorted.lens[i]].as_str()
+        if u == "/net" || str.starts_with(u, "/net:") || str.starts_with(u, "/net/") { allowNet = true }
+        if str.starts_with(u, "/fs") && (str.ends_with(u, ":rw") || str.ends_with(u, ":wo")) { allowWrite = true }
+        if u == "/proc:exec" || u == "/proc/fork:ctl" || str.starts_with(u, "/proc:exec") || str.starts_with(u, "/proc/fork") { allowExec = true }
+        if u == "/env" || str.starts_with(u, "/env:") || str.starts_with(u, "/env/") { allowEnv = true }
+    }
+    var capFlags: u64 = 1u64
+    if allowNet { capFlags = capFlags | 2u64 }
+    if allowWrite { capFlags = capFlags | 4u64 }
+    if allowExec { capFlags = capFlags | 8u64 }
+    if allowEnv { capFlags = capFlags | 16u64 }
+
+    var st = crypto.Sha256State.{  }
+    crypto.Sha256Init(&mut st)
+    crypto.Sha256Update(&mut st, b"cells.policy/v1\n")
+    crypto.Sha256Update(&mut st, if allowNet { b"net=1\n" } else { b"net=0\n" })
+    crypto.Sha256Update(&mut st, if allowWrite { b"write=1\n" } else { b"write=0\n" })
+    crypto.Sha256Update(&mut st, if allowExec { b"exec=1\n" } else { b"exec=0\n" })
+    crypto.Sha256Update(&mut st, if allowEnv { b"env=1\n" } else { b"env=0\n" })
+    crypto.Sha256Update(&mut st, b"uses=")
+    for i in 0..sorted.count {
+        if i > 0 { crypto.Sha256Update(&mut st, b",") }
+        crypto.Sha256Update(&mut st, sorted.items[i][0..sorted.lens[i]])
+    }
+    crypto.Sha256Update(&mut st, b"\nsyscalls=\n")
+    var dig = crypto.Sha256Digest.{  }
+    crypto.Sha256Final(&mut st, &mut dig)
+    var hexBuf: [64]u8
+    if (hex.Encode(dig.bytes[..], hexBuf[..]) ?? 0usize) != 64 {
+        return b""
+    }
+    let psha = hexBuf[0..64].as_str()
+
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    field(&mut w, dst, "schema", "cells.policy/v1")
+    json.Key(&mut w, dst, b"allow_net")
+    json.BoolVal(&mut w, dst, allowNet)
+    json.Key(&mut w, dst, b"allow_write")
+    json.BoolVal(&mut w, dst, allowWrite)
+    json.Key(&mut w, dst, b"allow_exec")
+    json.BoolVal(&mut w, dst, allowExec)
+    json.Key(&mut w, dst, b"allow_env")
+    json.BoolVal(&mut w, dst, allowEnv)
+    json.Key(&mut w, dst, b"cap_flags")
+    json.U64Val(&mut w, dst, capFlags)
+    json.Key(&mut w, dst, b"declared_uses")
+    json.ArrBegin(&mut w, dst)
+    for i in 0..sorted.count {
+        json.StrVal(&mut w, dst, sorted.items[i][0..sorted.lens[i]])
+    }
+    json.ArrEnd(&mut w, dst)
+    json.Key(&mut w, dst, b"syscalls")
+    json.ArrBegin(&mut w, dst)
+    json.ArrEnd(&mut w, dst)
+    field(&mut w, dst, "policy_sha256", psha)
+    json.ObjEnd(&mut w, dst)
+    return json.JsonText(&w, dst) ?? b""
+}
+
+// ── Receipt Serialization, Parsing, Trailers & Evidence Formatting ───────────
+
+func writeCapSetJson(w: &mut json.JsonBuf, mut dst: []mut u8, key: str, set: &CapSet) {
+    json.Key(w, dst, key.bytes())
+    json.ArrBegin(w, dst)
+    for i in 0..set.count {
+        json.StrVal(w, dst, set.items[i][0..set.lens[i]])
+    }
+    json.ArrEnd(w, dst)
+}
+
+func formatProofReceiptJson(
+    r: &mut ProofReceipt,
+    changedFiles: []str,
+    outOfScope: []str,
+    mut dst: []mut u8,
+) -> []u8 {
+    if dst.len < 256 {
+        return b""
+    }
+    var w = json.JsonInit(dst.len - 128)
+    json.ObjBegin(&mut w, dst)
+    field(&mut w, dst, "schema", "inu.proof/v1")
+    json.Key(&mut w, dst, b"ok")
+    json.BoolVal(&mut w, dst, r.ok)
+    field(&mut w, dst, "base_ref", r.baseRef[0..r.baseRefLen].as_str())
+    field(&mut w, dst, "max_cap_delta", r.maxCapDelta[0..r.maxCapDeltaLen].as_str())
+    json.Key(&mut w, dst, b"cap_delta_ok")
+    json.BoolVal(&mut w, dst, r.capDeltaOk)
+    writeCapSetJson(&mut w, dst, "base_caps", &r.baseCaps)
+    writeCapSetJson(&mut w, dst, "candidate_caps", &r.candCaps)
+    writeCapSetJson(&mut w, dst, "added_caps", &r.addedCaps)
+    writeCapSetJson(&mut w, dst, "removed_caps", &r.removedCaps)
+    json.Key(&mut w, dst, b"verify_required")
+    json.BoolVal(&mut w, dst, r.verifyRequired)
+    json.Key(&mut w, dst, b"verify_ran")
+    json.BoolVal(&mut w, dst, r.verifyRan)
+    json.Key(&mut w, dst, b"verify_ok")
+    json.BoolVal(&mut w, dst, r.verifyOk)
+    json.Key(&mut w, dst, b"verify_blocks_total")
+    json.U64Val(&mut w, dst, r.verifyBlocksTotal)
+    json.Key(&mut w, dst, b"proved_blocks")
+    json.U64Val(&mut w, dst, r.provedBlocks)
+    json.Key(&mut w, dst, b"proved_invariants")
+    json.U64Val(&mut w, dst, r.provedInvariants)
+    json.Key(&mut w, dst, b"zero_alloc_required")
+    json.BoolVal(&mut w, dst, r.zeroAllocRequired)
+    json.Key(&mut w, dst, b"zero_alloc_ok")
+    json.BoolVal(&mut w, dst, r.zeroAllocOk)
+    json.Key(&mut w, dst, b"allocating_fns")
+    json.U64Val(&mut w, dst, r.allocatingFns)
+    json.Key(&mut w, dst, b"diff_scope_ok")
+    json.BoolVal(&mut w, dst, r.diffScopeOk)
+    json.Key(&mut w, dst, b"changed_files")
+    json.ArrBegin(&mut w, dst)
+    for f in changedFiles {
+        json.StrVal(&mut w, dst, f.bytes())
+    }
+    json.ArrEnd(&mut w, dst)
+    json.Key(&mut w, dst, b"out_of_scope")
+    json.ArrBegin(&mut w, dst)
+    for f in outOfScope {
+        json.StrVal(&mut w, dst, f.bytes())
+    }
+    json.ArrEnd(&mut w, dst)
+    if r.egressTapeShaLen > 0 {
+        field(&mut w, dst, "egress_tape_sha256", r.egressTapeSha[0..r.egressTapeShaLen].as_str())
+    }
+    if r.costMicros > 0 {
+        json.Key(&mut w, dst, b"cost_micros")
+        json.I64Val(&mut w, dst, r.costMicros)
+    }
+    if r.failReasonLen > 0 {
+        field(&mut w, dst, "reason", r.failReason[0..r.failReasonLen].as_str())
+    }
+    json.ObjEnd(&mut w, dst)
+    let canon = json.JsonText(&w, dst) ?? b""
+    if canon.len < 2 {
+        return b""
+    }
+    var hexBuf: [64]u8
+    let digHex = sha256HexBytes(canon, hexBuf[..])
+    if digHex.len != 64 {
+        return b""
+    }
+    var db = text.NewStringBuilder(r.digest[..])
+    if !db.Append("sha256:") || !db.Append(digHex) {
+        return b""
+    }
+    r.digestLen = db.Len()
+
+    // Splice deterministic proof_digest right before closing '}'.
+    var pos = canon.len - 1
+    let pfx = b",\"proof_digest\":\""
+    if pos + pfx.len + r.digestLen + 2 > dst.len {
+        return b""
+    }
+    for k in 0..pfx.len { dst[pos] = pfx[k]; pos += 1 }
+    for k in 0..r.digestLen { dst[pos] = r.digest[k]; pos += 1 }
+    dst[pos] = 34u8; pos += 1
+    dst[pos] = 125u8; pos += 1
+    return dst[0..pos]
+}
+
+// Parse an inu.proof/v1 or signed eusocia.provenance/v1 JSON receipt, verifying
+// canonical digest (and HMAC-SHA256 when hmacKey is non-empty) fail-closed.
+func parseProofReceiptJson(raw: []u8, out: &mut ProofReceipt) -> bool {
+    return parseProofReceiptJsonWithKey(raw, b"", out)
+}
+
+func parseProofReceiptJsonWithKey(raw: []u8, hmacKey: []u8, out: &mut ProofReceipt) -> bool {
+    *out = ProofReceipt.{  }
+    let trimmed = text.TrimAscii(raw)
+    if trimmed.len < 2 || trimmed[0] != 123u8 || trimmed[trimmed.len - 1] != 125u8 || containsSecretPattern(trimmed) {
+        return false
+    }
+    var schBuf: [64]u8
+    let (okS, sch) = unescapeJsonStr(value(trimmed, "schema"), schBuf[..])
+    if !okS {
+        return false
+    }
+    if sch == "inu.proof/v1" {
+        let (_, dig) = unescapeJsonStr(value(trimmed, "proof_digest"), out.digest[..])
+        out.digestLen = dig.len
+        // Cryptographically verify canonical proof_digest and reject any tampered or trailing fields.
+        if dig.len != 71 || !str.starts_with(dig, "sha256:") || !isLowerHex64(dig.bytes()[7..71]) {
+            return false
+        }
+        let pfx = b",\"proof_digest\":\""
+        let tailLen = pfx.len + 71 + 2
+        if trimmed.len <= tailLen + 1 || trimmed[trimmed.len - 2] != 34u8 || trimmed[trimmed.len - 1] != 125u8 {
+            return false
+        }
+        let pfxStart = trimmed.len - tailLen
+        for k in 0..pfx.len {
+            if trimmed[pfxStart + k] != pfx[k] {
+                return false
+            }
+        }
+        for k in 0..71usize {
+            if trimmed[pfxStart + pfx.len + k] != dig.bytes()[k] {
+                return false
+            }
+        }
+        if str.contains(trimmed[0..pfxStart].as_str(), "\"proof_digest\"") {
+            return false
+        }
+        var st = crypto.Sha256State.{  }
+        crypto.Sha256Init(&mut st)
+        crypto.Sha256Update(&mut st, trimmed[0..pfxStart])
+        crypto.Sha256Update(&mut st, b"}")
+        var calcDig = crypto.Sha256Digest.{  }
+        crypto.Sha256Final(&mut st, &mut calcDig)
+        var calcHex: [64]u8
+        if (hex.Encode(calcDig.bytes[..], calcHex[..]) ?? 0usize) != 64 {
+            return false
+        }
+        if !crypto.ConstTimeEq(calcHex[0..64], dig.bytes()[7..71]) {
+            return false
+        }
+
+        out.ok = value(trimmed, "ok").as_str() == "true"
+        out.capDeltaOk = value(trimmed, "cap_delta_ok").as_str() == "true"
+        out.verifyRequired = value(trimmed, "verify_required").as_str() == "true"
+        out.verifyRan = value(trimmed, "verify_ran").as_str() == "true"
+        out.verifyOk = value(trimmed, "verify_ok").as_str() == "true"
+        out.verifyBlocksTotal = json.ReadU64(value(trimmed, "verify_blocks_total")) ?? 0u64
+        out.provedBlocks = json.ReadU64(value(trimmed, "proved_blocks")) ?? 0u64
+        out.provedInvariants = json.ReadU64(value(trimmed, "proved_invariants")) ?? 0u64
+        out.zeroAllocRequired = value(trimmed, "zero_alloc_required").as_str() == "true"
+        out.zeroAllocOk = value(trimmed, "zero_alloc_ok").as_str() == "true"
+        out.allocatingFns = json.ReadU64(value(trimmed, "allocating_fns")) ?? 0u64
+        out.diffScopeOk = value(trimmed, "diff_scope_ok").as_str() == "true"
+        out.costMicros = text.ParseInt(value(trimmed, "cost_micros")) ?? 0i64
+        let (_, mcd) = unescapeJsonStr(value(trimmed, "max_cap_delta"), out.maxCapDelta[..])
+        out.maxCapDeltaLen = mcd.len
+        let (_, br) = unescapeJsonStr(value(trimmed, "base_ref"), out.baseRef[..])
+        out.baseRefLen = br.len
+        let (_, eg) = unescapeJsonStr(value(trimmed, "egress_tape_sha256"), out.egressTapeSha[..])
+        out.egressTapeShaLen = eg.len
+        addCapArrayToSet(value(trimmed, "added_caps"), &mut out.addedCaps)
+        addCapArrayToSet(value(trimmed, "removed_caps"), &mut out.removedCaps)
+        out.valid = true
+        return true
+    }
+
+    // Strictly verify eusocia.provenance/v1 (canonical payload_sha256 + optional/required hmac_sha256).
+    if sch == "eusocia.provenance/v1" {
+        let pSpan = value(trimmed, "payload_sha256")
+        var pHexBuf: [80]u8
+        let (okP, provPayload) = unescapeJsonStr(pSpan, pHexBuf[..])
+        if !okP || !isLowerHex64(provPayload.bytes()) {
+            return false
+        }
+        let commaPos = findLastBytes(trimmed, b",\"payload_sha256\":\"")
+        if commaPos <= 0 {
+            return false
+        }
+        let clen = commaPos as usize
+        if clen + 1 >= proofAuxBuf.len {
+            return false
+        }
+        if str.contains(trimmed[0..clen].as_str(), "\"payload_sha256\"") {
+            return false
+        }
+        let pfx1 = b",\"payload_sha256\":\""
+        let afterPayloadPos = clen + pfx1.len + 65
+        if afterPayloadPos >= trimmed.len || trimmed[clen + pfx1.len + 64] != 34u8 {
+            return false
+        }
+        if !crypto.ConstTimeEq(trimmed[clen + pfx1.len..clen + pfx1.len + 64], provPayload.bytes()) {
+            return false
+        }
+        let tail = trimmed[afterPayloadPos..trimmed.len]
+        var hasHmac = false
+        var provHmac: [64]u8
+        if tail.len == 1 && tail[0] == 125u8 {
+            hasHmac = false
+        } else {
+            let hpfx = b",\"hmac_sha256\":\""
+            if tail.len != hpfx.len + 66 || tail[hpfx.len + 64] != 34u8 || tail[hpfx.len + 65] != 125u8 {
+                return false
+            }
+            for k in 0..hpfx.len {
+                if tail[k] != hpfx[k] {
+                    return false
+                }
+            }
+            let hSlice = tail[hpfx.len..hpfx.len + 64]
+            if !isLowerHex64(hSlice) {
+                return false
+            }
+            for k in 0..64usize { provHmac[k] = hSlice[k] }
+            hasHmac = true
+        }
+
+        // Reconstruct canonical payload `{...}` and verify payload_sha256 (+ hmac_sha256 if key set).
+        for k in 0..clen { proofAuxBuf[k] = trimmed[k] }
+        proofAuxBuf[clen] = 125u8
+        let canon = proofAuxBuf[0..clen + 1]
+        var expPayHex: [64]u8
+        if sha256HexBytes(canon, expPayHex[..]).len != 64 || !crypto.ConstTimeEq(expPayHex[0..64], provPayload.bytes()) {
+            return false
+        }
+        if hmacKey.len > 0 {
+            if !hasHmac {
+                return false
+            }
+            var hDig = crypto.Sha256Digest.{  }
+            crypto.HmacSha256(hmacKey, canon, &mut hDig)
+            var expHmacHex: [64]u8
+            if (hex.Encode(hDig.bytes[..], expHmacHex[..]) ?? 0usize) != 64 || !crypto.ConstTimeEq(expHmacHex[0..64], provHmac[0..64]) {
+                return false
+            }
+        }
+
+        let ps = value(trimmed, "proof_summary")
+        if ps.len <= 2 || ps[0] != 123u8 {
+            return false
+        }
+        out.verifyOk = value(ps, "verify_ok").as_str() == "true"
+        out.verifyRan = true
+        out.provedBlocks = json.ReadU64(value(ps, "proved_blocks")) ?? 0u64
+        out.verifyBlocksTotal = out.provedBlocks
+        out.capDeltaOk = value(ps, "cap_delta_ok").as_str() == "true"
+        out.diffScopeOk = value(ps, "diff_scope_ok").as_str() == "true"
+        let allocsChecked = value(ps, "allocs_checked").as_str() == "true"
+        out.zeroAllocRequired = allocsChecked
+        out.zeroAllocOk = !allocsChecked || value(ps, "allocs_zero").as_str() == "true"
+        out.ok = out.verifyOk && out.capDeltaOk && out.diffScopeOk && out.zeroAllocOk
+        out.costMicros = text.ParseInt(value(ps, "cost_micros")) ?? 0i64
+        let (_, eg) = unescapeJsonStr(value(ps, "egress_tape_sha256"), out.egressTapeSha[..])
+        out.egressTapeShaLen = eg.len
+        var db = text.NewStringBuilder(out.digest[..])
+        let _ = db.Append("sha256:")
+        let _ = db.Append(provPayload)
+        out.digestLen = db.Len()
+        out.valid = true
+        return true
+    }
+    return false
+}
+
+func formatCapDeltaSummary(r: &ProofReceipt, mut dst: []mut u8) -> str {
+    if r.addedCaps.count == 0 && r.removedCaps.count == 0 {
+        let n = copyInto(dst, b"none")
+        return dst[0..n].as_str()
+    }
+    var wb = text.NewStringBuilder(dst)
+    var first = true
+    for i in 0..r.addedCaps.count {
+        if !first { let _ = wb.Append(",") }
+        first = false
+        let _ = wb.Append("+")
+        let _ = wb.Append(r.addedCaps.items[i][0..r.addedCaps.lens[i]].as_str())
+    }
+    for i in 0..r.removedCaps.count {
+        if !first { let _ = wb.Append(",") }
+        first = false
+        let _ = wb.Append("-")
+        let _ = wb.Append(r.removedCaps.items[i][0..r.removedCaps.lens[i]].as_str())
+    }
+    return wb.String()
+}
+
+func formatProofCommitTrailers(r: &ProofReceipt, mut dst: []mut u8) -> str {
+    var wb = text.NewStringBuilder(dst)
+    if r.valid && r.digestLen > 0 {
+        let _ = wb.Append("Inu-Proof-Digest: ")
+        let _ = wb.Append(r.digest[0..r.digestLen].as_str())
+        let _ = wb.Append("\nInu-Verify-Blocks: ")
+        let _ = wb.AppendU64(r.provedBlocks)
+        let _ = wb.Append("/")
+        let _ = wb.AppendU64(r.verifyBlocksTotal)
+        var cdBuf: [512]u8
+        let _ = wb.Append("\nInu-Cap-Delta: ")
+        let _ = wb.Append(formatCapDeltaSummary(r, cdBuf[..]))
+        let _ = wb.Append("\n")
+    }
+    if r.egressTapeShaLen == 64 {
+        let _ = wb.Append("Inu-Egress-Tape: sha256:")
+        let _ = wb.Append(r.egressTapeSha[0..64].as_str())
+        let _ = wb.Append("\n")
+    }
+    return wb.String()
+}
+
+func formatProofEvidenceTable(r: &ProofReceipt, mut dst: []mut u8) -> str {
+    var wb = text.NewStringBuilder(dst)
+    let _ = wb.Append("### Proof & Capability Summary\n\n| Check | Result |\n| --- | --- |\n")
+    if r.valid && r.digestLen > 0 {
+        let _ = wb.Append("| Proof Status | ")
+        let _ = wb.Append(if r.ok { "PASS" } else { "FAIL" })
+        let _ = wb.Append(" (`")
+        let _ = wb.Append(r.digest[0..r.digestLen].as_str())
+        let _ = wb.Append("`) |\n")
+        let _ = wb.Append("| Verify Blocks | ")
+        let _ = wb.AppendU64(r.provedBlocks)
+        let _ = wb.Append("/")
+        let _ = wb.AppendU64(r.verifyBlocksTotal)
+        let _ = wb.Append(" PROVED (")
+        let _ = wb.AppendU64(r.provedInvariants)
+        let _ = wb.Append(" invariants) |\n")
+        var cdBuf: [512]u8
+        let _ = wb.Append("| Capability Delta | `")
+        let _ = wb.Append(formatCapDeltaSummary(r, cdBuf[..]))
+        let _ = wb.Append("` (")
+        let _ = wb.Append(if r.capDeltaOk { "pass" } else { "fail" })
+        let _ = wb.Append(") |\n")
+        let _ = wb.Append("| Diff Scope | ")
+        let _ = wb.Append(if r.diffScopeOk { "pass" } else { "fail" })
+        let _ = wb.Append(" |\n")
+        if r.zeroAllocRequired {
+            let _ = wb.Append("| Zero-Alloc | ")
+            let _ = wb.Append(if r.zeroAllocOk { "pass" } else { "fail" })
+            let _ = wb.Append(" (")
+            let _ = wb.AppendU64(r.allocatingFns)
+            let _ = wb.Append(" allocating) |\n")
+        }
+        if r.costMicros > 0 {
+            let _ = wb.Append("| Micro-USD Cost | ")
+            var cBuf: [32]u8
+            let _ = wb.Append((text.FormatI64(r.costMicros, cBuf[..]) ?? b"0").as_str())
+            let _ = wb.Append(" |\n")
+        }
+    }
+    if r.egressTapeShaLen == 64 {
+        let _ = wb.Append("| Egress Tape | `sha256:")
+        let _ = wb.Append(r.egressTapeSha[0..64].as_str())
+        let _ = wb.Append("` |\n")
+    }
+    return wb.String()
+}
+
+// ── File Safety, Toolchain & Git Tree Export Helpers ─────────────────────────
+
+func isRegularNonSymlink(path: str) -> bool uses /fs:ro {
+    if path.len == 0 || !fs.exists(path) {
+        return false
+    }
+    var lbuf: [64]u8
+    if fs.readlink(path, lbuf[..]).err == 0 {
+        return false
+    }
+    let m = fs.mode(path) ?? 0usize
+    return (m & MODE_TYPE_MASK) == MODE_REG
+}
+
+func hashRegularNonSymlinkFile(path: str, mut hexOut: []mut u8) -> bool uses /fs:ro {
+    if !isRegularNonSymlink(path) {
+        return false
+    }
+    return sha256HexFile(path, hexOut)
+}
+
+func validCapPolicyFile(path: str) -> bool uses /fs:ro {
+    if !safePath(path) || !isRegularNonSymlink(path) {
+        return false
+    }
+    for c in path.bytes() {
+        if c == 44u8 {
+            return false
+        }
+    }
+    let n = stdfs.ReadFileAll(path, proofCapPolReadBuf[..]) ?? 0usize
+    if n < 2 || n >= proofCapPolReadBuf.len {
+        return false
+    }
+    let trimmed = text.TrimAscii(proofCapPolReadBuf[0..n])
+    if trimmed.len < 2 || trimmed[0] != 123u8 || trimmed[trimmed.len - 1] != 125u8 {
+        return false
+    }
+    var sBuf: [64]u8
+    let (okS, s) = unescapeJsonStr(value(trimmed, "schema"), sBuf[..])
+    return okS && s == "cells.policy/v1"
+}
+
+func resolveKudaTool(mut dst: []mut u8) -> str uses /env:ro, /fs:ro, /proc:exec {
+    let envK = os.env("INU_KUDA") ?? ""
+    if envK.len > 0 && safePath(envK) && fs.exists(envK) {
+        return envK
+    }
+    let home = os.env("HOME") ?? ""
+    if home.len > 0 && str.starts_with(home, "/") {
+        let cand = concat(home, "/.local/bin/kuda", dst)
+        if cand.len > 0 && safePath(cand) && fs.exists(cand) {
+            return cand
+        }
+    }
+    if fs.exists("/usr/local/bin/kuda") {
+        return "/usr/local/bin/kuda"
+    }
+    return whichTool("kuda", dst)
+}
+
+func runKudaInDir(workDir: str, kudaBin: str, kudaArgs: []str, mut outBuf: []mut u8, outLen: &mut usize) -> i32 uses /proc:exec {
+    var argv: [16]str
+    var n = 0usize
+    if workDir.len > 0 {
+        argv[n] = "-C"; n += 1
+        argv[n] = workDir; n += 1
+    }
+    argv[n] = kudaBin; n += 1
+    for a in kudaArgs {
+        if n < argv.len {
+            argv[n] = a; n += 1
+        }
+    }
+    *outLen = 0
+    return proc.run("/usr/bin/env", argv[0..n], b"", outBuf, outLen, 120000) ?? 125i32
+}
+
+func exportGitTreeToDir(repoDir: str, treeRef: str, dstDir: str) -> bool uses /proc:exec, /fs:rw {
+    var tarDirBuf: [512]u8
+    let tarDir = privateDir(tarDirBuf[..])
+    if tarDir.len == 0 {
+        return false
+    }
+    defer rmDirRecursive(tarDir)
+    var tarPathBuf: [576]u8
+    let tarPath = concat(tarDir, "/tree.tar", tarPathBuf[..])
+    let archArgs = ["archive", "--format=tar", "--output", tarPath, treeRef]
+    var outN = 0usize
+    if gitRun(repoDir, archArgs[..], b"", proofAuxBuf[..], &mut outN) != 0 {
+        return false
+    }
+    let untarArgs = ["tar", "-xf", tarPath, "-C", dstDir]
+    outN = 0
+    let rc = proc.run("/usr/bin/env", untarArgs[..], b"", proofAuxBuf[..], &mut outN, 60000) ?? 125i32
+    return rc == 0
+}
+
+func dirHasKudaFiles(dirPath: str) -> bool uses /fs:ro {
+    let lr = fs.list(dirPath, proofDirListBuf[..])
+    if lr.err != 0 {
+        return false
+    }
+    var it: stdfs.DirIter
+    stdfs.DirStart(&mut it, proofDirListBuf[0..lr.val])
+    while true {
+        let ent = stdfs.DirNext(&mut it) ?? stdfs.DirEntry.{  }
+        if ent.name.len == 0 {
+            break
+        }
+        if str.ends_with(ent.name.as_str(), ".kd") {
+            return true
+        }
+    }
+    return false
+}
+
+func dirHasVerifyBlock(dirPath: str) -> bool uses /fs:ro {
+    let lr = fs.list(dirPath, proofDirListBuf[..])
+    if lr.err != 0 {
+        return false
+    }
+    var it: stdfs.DirIter
+    stdfs.DirStart(&mut it, proofDirListBuf[0..lr.val])
+    var pBuf: [640]u8
+    while true {
+        let ent = stdfs.DirNext(&mut it) ?? stdfs.DirEntry.{  }
+        if ent.name.len == 0 {
+            break
+        }
+        let nm = ent.name.as_str()
+        if !str.ends_with(nm, ".kd") {
+            continue
+        }
+        let full = joinFsPath(dirPath, ent.name, pBuf[..])
+        if full.len == 0 {
+            continue
+        }
+        let n = stdfs.ReadFileAll(full, proofVerifyScanBuf[..]) ?? 0usize
+        if n > 0 && str.contains(proofVerifyScanBuf[0..n].as_str(), "verify \"") {
+            return true
+        }
+    }
+    return false
+}
+
+func discoverTargetPackages(
+    candRoot: str,
+    explicitPkgs: []str,
+    changedFiles: []str,
+) -> usize uses /fs:ro {
+    var pkgCount = 0usize
+    if explicitPkgs.len > 0 {
+        for p in explicitPkgs {
+            if pkgCount < MAX_PROOF_PKGS && p.len > 0 && p.len <= 256 {
+                proofPkgLens[pkgCount] = copyInto(proofPkgBuf[pkgCount][..], p.bytes())
+                pkgCount += 1
+            }
+        }
+        return pkgCount
+    }
+    var dBuf: [256]u8
+    for f in changedFiles {
+        if !str.ends_with(f, ".kd") {
+            continue
+        }
+        let d = dirOfPath(f, dBuf[..])
+        var dup = false
+        for k in 0..pkgCount {
+            if proofPkgBuf[k][0..proofPkgLens[k]].as_str() == d {
+                dup = true
+                break
+            }
+        }
+        if !dup && pkgCount < MAX_PROOF_PKGS {
+            var fullBuf: [640]u8
+            let full = if d == "." { candRoot } else { joinFsPath(candRoot, d.bytes(), fullBuf[..]) }
+            if full.len > 0 && fs.exists(full) && dirHasKudaFiles(full) {
+                proofPkgLens[pkgCount] = copyInto(proofPkgBuf[pkgCount][..], d.bytes())
+                pkgCount += 1
+            }
+        }
+    }
+    if pkgCount == 0 && dirHasKudaFiles(candRoot) {
+        proofPkgLens[0] = copyInto(proofPkgBuf[0][..], b".")
+        pkgCount = 1
+    }
+    return pkgCount
+}
+
+func checkPkgZeroAlloc(candRoot: str, kudaBin: str, relPkg: str, allocOut: &mut u64) -> bool uses /fs:rw, /proc:exec {
+    *allocOut = 0
+    var fDirBuf: [512]u8
+    let fDir = privateDir(fDirBuf[..])
+    if fDir.len == 0 {
+        return false
+    }
+    defer rmDirRecursive(fDir)
+    var binPathBuf: [576]u8
+    var factsPathBuf: [600]u8
+    let tmpBin = concat(fDir, "/checkbin", binPathBuf[..])
+    let factsPath = concat(tmpBin, ".facts.json", factsPathBuf[..])
+    var bArgs: [5]str
+    bArgs[0] = "build"
+    bArgs[1] = "--facts"
+    bArgs[2] = "-o"
+    bArgs[3] = tmpBin
+    bArgs[4] = relPkg
+    var bn = 0usize
+    let brc = runKudaInDir(candRoot, kudaBin, bArgs[..], proofOutBuf[..], &mut bn)
+    if brc != 0 || !fs.exists(factsPath) {
+        return false
+    }
+    let fnLen = stdfs.ReadFileAll(factsPath, proofOutBuf[..]) ?? 0usize
+    if fnLen == 0 || fnLen >= proofOutBuf.len {
+        return false
+    }
+    return parseKudaFactsZeroAlloc(proofOutBuf[0..fnLen], allocOut)
+}
+
+func setReceiptFailReason(r: &mut ProofReceipt, msg: str) {
+    if r.failReasonLen == 0 {
+        r.failReasonLen = copyInto(r.failReason[..], msg.bytes())
+    }
+}
+
+// Core patch verifier supporting working tree, staged index, or explicit base..head git range.
+func runVerifyPatch(
+    opts: &VerifyPatchOpts,
+    receiptOut: &mut ProofReceipt,
+    changedOut: &mut usize,
+    outOfScopeOut: &mut usize,
+) -> bool uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo {
+    *receiptOut = ProofReceipt.{
+        capDeltaOk: true,
+        verifyOk: true,
+        zeroAllocOk: true,
+        diffScopeOk: true,
+    }
+    *changedOut = 0
+    *outOfScopeOut = 0
+
+    var cwdBuf: [512]u8
+    let repoDir = if opts.dir.len > 0 { opts.dir } else { proc.cell_here(cwdBuf[..]) }
+    let baseRef = if opts.baseRef.len > 0 { opts.baseRef } else { "HEAD" }
+    let maxMode = if opts.maxCapDelta.len > 0 { opts.maxCapDelta } else { "none" }
+    receiptOut.baseRefLen = copyInto(receiptOut.baseRef[..], baseRef.bytes())
+    receiptOut.maxCapDeltaLen = copyInto(receiptOut.maxCapDelta[..], maxMode.bytes())
+    receiptOut.verifyRequired = opts.requireVerify
+    receiptOut.zeroAllocRequired = opts.requireZeroAlloc
+
+    if opts.egressTape.len > 0 {
+        if !hashRegularNonSymlinkFile(opts.egressTape, receiptOut.egressTapeSha[..]) {
+            setReceiptFailReason(receiptOut, "--egress-tape file not found or symlink refused")
+            receiptOut.valid = true
+            receiptOut.ok = false
+            return false
+        }
+        receiptOut.egressTapeShaLen = 64
+    }
+
+    // 1. Collect changed file list.
+    var changedCount = 0usize
+    if opts.headRef.len > 0 {
+        var rBuf: [320]u8
+        var rb = text.NewStringBuilder(rBuf[..])
+        let _ = rb.Append(baseRef)
+        let _ = rb.Append("..")
+        let _ = rb.Append(opts.headRef)
+        let dArgs = ["--literal-pathspecs", "diff", "--name-only", "-z", rb.String()]
+        var n = 0usize
+        if gitRun(repoDir, dArgs[..], b"", proofChangedRawBuf[..], &mut n) != 0 {
+            setReceiptFailReason(receiptOut, "failed listing git range diff")
+            receiptOut.valid = true
+            return false
+        }
+        changedCount = parseNulPathList(proofChangedRawBuf[0..n], proofChangedList[..])
+    } else if opts.staged {
+        if baseRef != "HEAD" {
+            let dArgs = ["--literal-pathspecs", "diff", "--cached", baseRef, "--name-only", "-z"]
+            var n = 0usize
+            if gitRun(repoDir, dArgs[..], b"", proofChangedRawBuf[..], &mut n) != 0 {
+                setReceiptFailReason(receiptOut, "failed listing staged files against base ref")
+                receiptOut.valid = true
+                return false
+            }
+            changedCount = parseNulPathList(proofChangedRawBuf[0..n], proofChangedList[..])
+        } else {
+            var noPaths: [0]str
+            let (okS, sc) = gitListStagedFiles(repoDir, noPaths[..], proofChangedRawBuf[..], proofChangedList[..])
+            if !okS {
+                setReceiptFailReason(receiptOut, "failed listing staged files")
+                receiptOut.valid = true
+                return false
+            }
+            changedCount = sc
+        }
+    } else {
+        let dArgs = ["--literal-pathspecs", "diff", "--name-only", "-z", baseRef]
+        var n = 0usize
+        if gitRun(repoDir, dArgs[..], b"", proofChangedRawBuf[..], &mut n) != 0 {
+            setReceiptFailReason(receiptOut, "failed listing working-tree diff against base ref")
+            receiptOut.valid = true
+            return false
+        }
+        changedCount = parseNulPathList(proofChangedRawBuf[0..n], proofChangedList[..])
+        let uArgs = ["ls-files", "--others", "--exclude-standard", "-z"]
+        var un = 0usize
+        if gitRun(repoDir, uArgs[..], b"", proofUntrackedRawBuf[..], &mut un) == 0 && un > 0 {
+            var tmpUntracked: [256]str
+            let uc = parseNulPathList(proofUntrackedRawBuf[0..un], tmpUntracked[..])
+            for k in 0..uc {
+                var dup = false
+                for j in 0..changedCount {
+                    if proofChangedList[j] == tmpUntracked[k] {
+                        dup = true
+                        break
+                    }
+                }
+                if !dup && changedCount < proofChangedList.len {
+                    proofChangedList[changedCount] = tmpUntracked[k]
+                    changedCount += 1
+                }
+            }
+        }
+    }
+    receiptOut.changedCount = changedCount
+    *changedOut = changedCount
+
+    // 2. Check --diff-scope globs.
+    let scopes = opts.diffScopes[0..opts.diffScopesLen]
+    var oosCount = 0usize
+    if scopes.len > 0 {
+        for i in 0..changedCount {
+            if !matchesAnyDiffScope(proofChangedList[i], scopes) {
+                if oosCount < proofOutOfScopeList.len {
+                    proofOutOfScopeList[oosCount] = proofChangedList[i]
+                    oosCount += 1
+                }
+            }
+        }
+    }
+    receiptOut.outOfScopeCount = oosCount
+    *outOfScopeOut = oosCount
+    if oosCount > 0 {
+        receiptOut.diffScopeOk = false
+        setReceiptFailReason(receiptOut, "one or more changed files fall outside --diff-scope")
+    }
+
+    // 3. Export base tree (and staged/head candidate tree when needed) into private 0700 temp dirs.
+    var baseTmpBuf: [512]u8
+    let baseTmp = privateDir(baseTmpBuf[..])
+    if baseTmp.len == 0 {
+        setReceiptFailReason(receiptOut, "cannot create private temp dir for base tree")
+        receiptOut.valid = true
+        return false
+    }
+    defer rmDirRecursive(baseTmp)
+    let hasBase = exportGitTreeToDir(repoDir, baseRef, baseTmp)
+
+    var candTmpBuf: [512]u8
+    var candTmp = ""
+    var candRoot = repoDir
+    if opts.headRef.len > 0 {
+        candTmp = privateDir(candTmpBuf[..])
+        if candTmp.len == 0 || !exportGitTreeToDir(repoDir, opts.headRef, candTmp) {
+            if candTmp.len > 0 { rmDirRecursive(candTmp) }
+            setReceiptFailReason(receiptOut, "cannot export head ref for proof verification")
+            receiptOut.valid = true
+            return false
+        }
+        candRoot = candTmp
+    } else if opts.staged {
+        var treeShaBuf: [128]u8
+        let wtArgs = ["write-tree"]
+        let (okWt, treeSha) = gitTrimmed(repoDir, wtArgs[..], treeShaBuf[..])
+        candTmp = privateDir(candTmpBuf[..])
+        if !okWt || treeSha.len == 0 || candTmp.len == 0 || !exportGitTreeToDir(repoDir, treeSha, candTmp) {
+            if candTmp.len > 0 { rmDirRecursive(candTmp) }
+            setReceiptFailReason(receiptOut, "cannot export staged index tree for proof verification")
+            receiptOut.valid = true
+            return false
+        }
+        candRoot = candTmp
+    }
+    defer {
+        if candTmp.len > 0 {
+            rmDirRecursive(candTmp)
+        }
+    }
+
+    // 4. Discover Kuda target packages & run explain/verify/facts.
+    let pkgCount = discoverTargetPackages(candRoot, opts.pkgs[0..opts.pkgsLen], proofChangedList[0..changedCount])
+    if pkgCount > 0 {
+        var kudaBuf: [512]u8
+        let kudaBin = resolveKudaTool(kudaBuf[..])
+        if kudaBin.len == 0 {
+            setReceiptFailReason(receiptOut, "kuda compiler not found (set INU_KUDA or add kuda to PATH)")
+            receiptOut.capDeltaOk = false
+            receiptOut.verifyOk = false
+            receiptOut.zeroAllocOk = false
+            receiptOut.valid = true
+            return false
+        }
+
+        for pi in 0..pkgCount {
+            let relPkg = proofPkgBuf[pi][0..proofPkgLens[pi]].as_str()
+            proofPkgBaseTmp = CapSet.{  }
+            proofPkgCandTmp = CapSet.{  }
+            // 4a. Base capabilities (if package existed in base tree).
+            if hasBase {
+                var basePkgFullBuf: [640]u8
+                let basePkgFull = if relPkg == "." { baseTmp } else { joinFsPath(baseTmp, relPkg.bytes(), basePkgFullBuf[..]) }
+                if basePkgFull.len > 0 && fs.exists(basePkgFull) && (dirHasKudaFiles(basePkgFull) || str.ends_with(relPkg, ".kd")) {
+                    let expArgs = ["explain", "--caps", "--json", relPkg]
+                    var en = 0usize
+                    if runKudaInDir(baseTmp, kudaBin, expArgs[..], proofOutBuf[..], &mut en) == 0 {
+                        let _ = parseExplainCapsJson(proofOutBuf[0..en], &mut proofPkgBaseTmp)
+                    }
+                }
+            }
+            for k in 0..proofPkgBaseTmp.count {
+                capSetAdd(&mut receiptOut.baseCaps, proofPkgBaseTmp.items[k][0..proofPkgBaseTmp.lens[k]].as_str())
+            }
+
+            // 4b. Candidate capabilities (must succeed!) and per-package delta check (prevents cross-package masking).
+            let expArgs = ["explain", "--caps", "--json", relPkg]
+            var cn = 0usize
+            let crc = runKudaInDir(candRoot, kudaBin, expArgs[..], proofOutBuf[..], &mut cn)
+            if crc != 0 || !parseExplainCapsJson(proofOutBuf[0..cn], &mut proofPkgCandTmp) {
+                receiptOut.capDeltaOk = false
+                setReceiptFailReason(receiptOut, "kuda explain --caps --json failed on candidate package")
+            } else {
+                for k in 0..proofPkgCandTmp.count {
+                    capSetAdd(&mut receiptOut.candCaps, proofPkgCandTmp.items[k][0..proofPkgCandTmp.lens[k]].as_str())
+                }
+                let okPkgDelta = computeCapDelta(
+                    &proofPkgBaseTmp,
+                    &proofPkgCandTmp,
+                    maxMode,
+                    &mut proofAddedTmp,
+                    &mut proofRemovedTmp,
+                )
+                for k in 0..proofAddedTmp.count {
+                    capSetAdd(&mut receiptOut.addedCaps, proofAddedTmp.items[k][0..proofAddedTmp.lens[k]].as_str())
+                }
+                for k in 0..proofRemovedTmp.count {
+                    capSetAdd(&mut receiptOut.removedCaps, proofRemovedTmp.items[k][0..proofRemovedTmp.lens[k]].as_str())
+                }
+                if !okPkgDelta {
+                    receiptOut.capDeltaOk = false
+                    setReceiptFailReason(receiptOut, "unauthorized capability escalation exceeds --max-cap-delta")
+                }
+            }
+
+            // 4c. Formal verification (`kuda verify --json`).
+            var candPkgFullBuf: [640]u8
+            let candPkgFull = if relPkg == "." { candRoot } else { joinFsPath(candRoot, relPkg.bytes(), candPkgFullBuf[..]) }
+            let hasVerify = candPkgFull.len > 0 && fs.exists(candPkgFull) && (str.ends_with(relPkg, ".kd") || dirHasVerifyBlock(candPkgFull))
+            if opts.requireVerify || hasVerify {
+                receiptOut.verifyRan = true
+                let verArgs = ["verify", "--json", relPkg]
+                var vn = 0usize
+                let vrc = runKudaInDir(candRoot, kudaBin, verArgs[..], proofOutBuf[..], &mut vn)
+                var vOk = false
+                var vTot = 0u64
+                var vPr = 0u64
+                var vInv = 0u64
+                let parsed = parseKudaVerifyJson(proofOutBuf[0..vn], &mut vOk, &mut vTot, &mut vPr, &mut vInv)
+                receiptOut.verifyBlocksTotal += vTot
+                receiptOut.provedBlocks += vPr
+                receiptOut.provedInvariants += vInv
+                if !parsed || vrc != 0 || !vOk || (vTot > 0 && vPr < vTot) {
+                    receiptOut.verifyOk = false
+                    setReceiptFailReason(receiptOut, "kuda verify --json failed or left unproved verify blocks")
+                }
+            }
+
+            // 4d. Zero-allocation facts (`kuda build --facts`).
+            if opts.requireZeroAlloc {
+                var allocCnt = 0u64
+                let fOk = checkPkgZeroAlloc(candRoot, kudaBin, relPkg, &mut allocCnt)
+                receiptOut.allocatingFns += allocCnt
+                if !fOk || allocCnt > 0 {
+                    receiptOut.zeroAllocOk = false
+                    setReceiptFailReason(receiptOut, "zero-allocation check failed (allocates=true or build --facts failed)")
+                }
+            }
+        }
+        if opts.requireVerify && (receiptOut.verifyBlocksTotal == 0 || receiptOut.provedBlocks < receiptOut.verifyBlocksTotal) {
+            receiptOut.verifyRan = true
+            receiptOut.verifyOk = false
+            setReceiptFailReason(receiptOut, "--require-verify requires at least one proved verify block")
+        }
+    } else if opts.requireVerify {
+        receiptOut.verifyRan = true
+        receiptOut.verifyOk = false
+        setReceiptFailReason(receiptOut, "--require-verify set but no Kuda package found")
+    }
+
+    receiptOut.ok = receiptOut.capDeltaOk && receiptOut.diffScopeOk &&
+        (!receiptOut.verifyRequired || receiptOut.verifyOk) &&
+        (!receiptOut.verifyRan || receiptOut.verifyOk) &&
+        (!receiptOut.zeroAllocRequired || receiptOut.zeroAllocOk)
+    receiptOut.valid = true
+    return receiptOut.ok
+}
+
+func proofSkipScanDir(name: str) -> bool {
+    return name == "." || name == ".." || name == ".git" || name == ".cells" || name == ".eusocia" ||
+        name == ".k8d" || name == ".kuda" || name == ".cache" || name == "dist" || name == "node_modules" ||
+        name == "target" || name == ".buckley"
+}
+
+// Discover Kuda package directories in root (root '.' plus nested subdirs up to depth 4).
+func discoverAllKudaPackages(root: str) -> usize uses /fs:ro {
+    var pkgCount = 0usize
+    var qh = 0usize
+    var qt = 1usize
+    proofScanQLens[0] = 0
+    proofScanQDepth[0] = 0
+    var dirPathBuf: [640]u8
+    var linkBuf: [128]u8
+
+    while qh < qt && pkgCount < MAX_PROOF_PKGS {
+        let rlen = proofScanQLens[qh]
+        let depth = proofScanQDepth[qh]
+        var relBuf: [256]u8
+        for k in 0..rlen { relBuf[k] = proofScanQueue[qh][k] }
+        qh += 1
+
+        let fullDir = if rlen == 0 { root } else { joinFsPath(root, relBuf[0..rlen], dirPathBuf[..]) }
+        if fullDir.len == 0 {
+            continue
+        }
+        let lr = fs.list(fullDir, proofDirListBuf[..])
+        if lr.err != 0 {
+            continue
+        }
+        var hasKd = false
+        var it: stdfs.DirIter
+        stdfs.DirStart(&mut it, proofDirListBuf[0..lr.val])
+        while true {
+            let ent = stdfs.DirNext(&mut it) ?? stdfs.DirEntry.{  }
+            if ent.name.len == 0 {
+                break
+            }
+            let nm = ent.name.as_str()
+            if nm == "." || nm == ".." {
+                continue
+            }
+            if str.ends_with(nm, ".kd") {
+                hasKd = true
+                continue
+            }
+            if proofSkipScanDir(nm) || depth >= 4u32 || qt >= 128 {
+                continue
+            }
+            var childRel: [256]u8
+            var clen = 0usize
+            if rlen > 0 {
+                if rlen + 1 + ent.name.len > 256 { continue }
+                for k in 0..rlen { childRel[k] = relBuf[k] }
+                childRel[rlen] = 47u8
+                for k in 0..ent.name.len { childRel[rlen + 1 + k] = ent.name[k] }
+                clen = rlen + 1 + ent.name.len
+            } else {
+                if ent.name.len > 256 { continue }
+                for k in 0..ent.name.len { childRel[k] = ent.name[k] }
+                clen = ent.name.len
+            }
+            var cFullBuf: [640]u8
+            let cFull = joinFsPath(root, childRel[0..clen], cFullBuf[..])
+            if cFull.len == 0 || fs.readlink(cFull, linkBuf[..]).err == 0 {
+                continue
+            }
+            let cm = fs.mode(cFull) ?? 0usize
+            if (cm & MODE_TYPE_MASK) == MODE_DIR {
+                for k in 0..clen { proofScanQueue[qt][k] = childRel[k] }
+                proofScanQLens[qt] = clen
+                proofScanQDepth[qt] = depth + 1u32
+                qt += 1
+            }
+        }
+        if hasKd && pkgCount < MAX_PROOF_PKGS {
+            if rlen == 0 {
+                proofPkgLens[pkgCount] = copyInto(proofPkgBuf[pkgCount][..], b".")
+            } else {
+                proofPkgLens[pkgCount] = copyInto(proofPkgBuf[pkgCount][..], relBuf[0..rlen])
+            }
+            pkgCount += 1
+        }
+    }
+    return pkgCount
+}
+
+// Derive canonical `cells.policy/v1` for a repo (supporting root, subdir-only, and multi-pkg repos).
+// When `allowHarnessExec` is true (in-cell `--harness`/`--model` adapter launch via `/bin/sh -c exec`),
+// grants `/proc:exec` while keeping `allow_write`, `allow_net`, and `allow_env` strictly least-privilege.
+func deriveSandboxPolicyForDir(cwd: str, outPath: str, allowHarnessExec: bool) -> bool uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo {
+    let pkgCount = discoverAllKudaPackages(cwd)
+    if pkgCount == 1 && proofPkgBuf[0][0..proofPkgLens[0]].as_str() == "." && !allowHarnessExec {
+        let args = ["cells", "policy", "derive", cwd, "-o", outPath]
+        var n = 0usize
+        let rc = proc.run("/usr/bin/env", args[..], b"", proofAuxBuf[..], &mut n, 30000) ?? 125i32
+        if rc == 0 && validCapPolicyFile(outPath) {
+            return true
+        }
+    }
+    var caps = CapSet.{  }
+    if pkgCount > 0 {
+        var kudaBuf: [512]u8
+        let kudaBin = resolveKudaTool(kudaBuf[..])
+        if kudaBin.len == 0 {
+            return false
+        }
+        for pi in 0..pkgCount {
+            let relPkg = proofPkgBuf[pi][0..proofPkgLens[pi]].as_str()
+            let expArgs = ["explain", "--caps", "--json", relPkg]
+            var en = 0usize
+            if runKudaInDir(cwd, kudaBin, expArgs[..], proofOutBuf[..], &mut en) != 0 ||
+               !parseExplainCapsJson(proofOutBuf[0..en], &mut caps) {
+                return false
+            }
+        }
+    }
+    if allowHarnessExec {
+        capSetAdd(&mut caps, "/proc:exec")
+    }
+    let pol = deriveCellsPolicyJsonFromCaps(&caps, proofPolScratch[..])
+    if pol.len == 0 {
+        return false
+    }
+    return writeExclusive(outPath, pol, 0o600)
+}
+
+func hasSymlinkComponentUnder(root: str, rel: []u8) -> bool uses /fs:ro {
+    var pBuf: [896]u8
+    var lBuf: [64]u8
+    var pos = 0usize
+    while pos < rel.len {
+        var end = pos
+        while end < rel.len && rel[end] != 47u8 {
+            end += 1
+        }
+        if end > 0 {
+            let sub = joinFsPath(root, rel[0..end], pBuf[..])
+            if sub.len == 0 || fs.readlink(sub, lBuf[..]).err == 0 {
+                return true
+            }
+        }
+        pos = end + 1
+    }
+    return false
+}
+
+func cellsSupportsCapPolicy() -> bool uses /proc:exec {
+    let args = ["cells", "policy", "--help"]
+    var n = 0usize
+    let rc = proc.run("/usr/bin/env", args[..], b"", proofAuxBuf[..], &mut n, 5000) ?? 125i32
+    return rc == 0
+}
+
+// Copy a small directory tree (.kd files + kuda.toml) from src into dst for read-only capability diffing.
+func copyKudaTreeShallow(srcDir: str, dstDir: str) -> bool uses /proc:exec, /fs:rw {
+    let cpArgs = ["cp", "-a", "--", srcDir, dstDir]
+    var n = 0usize
+    let rc = proc.run("/usr/bin/env", cpArgs[..], b"", proofAuxBuf[..], &mut n, 30000) ?? 125i32
+    return rc == 0
+}
+
+// Enforce --diff-scope and --max-cap-delta on a completed Cells workspace before declaring success.
+func verifyCellsWorkspaceGates(
+    space: str,
+    baseDir: str,
+    maxCapDelta: str,
+    scopes: []str,
+    mut diagOut: []mut u8,
+) -> (bool, usize) uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo {
+    if scopes.len == 0 && maxCapDelta.len == 0 {
+        return (true, 0)
+    }
+    let args = ["cells", "ws", "diff", space]
+    let rc = invoke(args[..])
+    if rc != 0 {
+        let n = copyInto(diagOut, b"failed reading cells ws diff for policy gate")
+        return (false, n)
+    }
+    let dlen = copyInto(proofWsDiffBuf[..], response[0..responseLen])
+    var changedCount = 0usize
+    var pos = 0usize
+    while pos < dlen && changedCount < 128 {
+        var end = pos
+        while end < dlen && proofWsDiffBuf[end] != 10u8 {
+            end += 1
+        }
+        let line = proofWsDiffBuf[pos..end]
+        pos = end + 1
+        if line.len >= 3 && line[1] == 32u8 && (line[0] == 65u8 || line[0] == 77u8 || line[0] == 68u8) {
+            let rel = line[2..line.len]
+            if safeRelPath(rel) && rel.len <= 256 {
+                proofWsChangedLens[changedCount] = copyInto(proofWsChangedBuf[changedCount][..], rel)
+                proofWsChangedStrs[changedCount] = proofWsChangedBuf[changedCount][0..proofWsChangedLens[changedCount]].as_str()
+                changedCount += 1
+            }
+        }
+    }
+
+    // 1. Check --diff-scope.
+    if scopes.len > 0 {
+        for i in 0..changedCount {
+            if !matchesAnyDiffScope(proofWsChangedStrs[i], scopes) {
+                var wb = text.NewStringBuilder(diagOut)
+                let _ = wb.Append("diff-scope violation: ")
+                let _ = wb.Append(proofWsChangedStrs[i])
+                let _ = wb.Append(" is outside allowed --diff-scope")
+                return (false, wb.Len())
+            }
+        }
+    }
+
+    // 2. Check --max-cap-delta across modified Kuda packages in workspace.
+    if maxCapDelta.len > 0 && maxCapDelta != "any" {
+        var kudaChanged = false
+        for i in 0..changedCount {
+            if str.ends_with(proofWsChangedStrs[i], ".kd") {
+                kudaChanged = true
+                break
+            }
+        }
+        if kudaChanged {
+            var kudaBuf: [512]u8
+            let kudaBin = resolveKudaTool(kudaBuf[..])
+            if kudaBin.len == 0 {
+                let n = copyInto(diagOut, b"kuda compiler not found for --max-cap-delta check")
+                return (false, n)
+            }
+            let state = stateDir()
+            var stageBuf: [768]u8
+            var upperBuf: [768]u8
+            var sb = text.NewStringBuilder(stageBuf[..])
+            var modRoot = ""
+            if sb.Append(state) && sb.Append("/") && sb.Append(space) && sb.Append("/vmstage") && fs.exists(sb.String()) {
+                modRoot = sb.String()
+            } else {
+                var ub = text.NewStringBuilder(upperBuf[..])
+                if ub.Append(state) && ub.Append("/") && ub.Append(space) && ub.Append("/upper") && fs.exists(ub.String()) {
+                    modRoot = ub.String()
+                }
+            }
+            if modRoot.len == 0 {
+                let n = copyInto(diagOut, b"workspace overlay directory unavailable for --max-cap-delta check")
+                return (false, n)
+            }
+            // Build merged temporary candidate copy (baseDir + modified .kd files from modRoot).
+            var tmpRootBuf: [512]u8
+            let tmpRoot = privateDir(tmpRootBuf[..])
+            if tmpRoot.len == 0 {
+                let n = copyInto(diagOut, b"cannot create temp dir for --max-cap-delta check")
+                return (false, n)
+            }
+            defer rmDirRecursive(tmpRoot)
+            var candDirBuf: [576]u8
+            let candDir = concat(tmpRoot, "/cand", candDirBuf[..])
+            if !copyKudaTreeShallow(baseDir, candDir) {
+                let n = copyInto(diagOut, b"cannot snapshot base tree for --max-cap-delta check")
+                return (false, n)
+            }
+            // Apply added/modified/deleted files from workspace diff into candDir.
+            var dpos = 0usize
+            var srcPathBuf: [896]u8
+            var dstPathBuf: [896]u8
+            var parentBuf: [896]u8
+            while dpos < dlen {
+                var dend = dpos
+                while dend < dlen && proofWsDiffBuf[dend] != 10u8 {
+                    dend += 1
+                }
+                let dline = proofWsDiffBuf[dpos..dend]
+                dpos = dend + 1
+                if dline.len >= 3 && dline[1] == 32u8 {
+                    let kind = dline[0]
+                    let rel = dline[2..dline.len]
+                    if !safeRelPath(rel) {
+                        continue
+                    }
+                    let dstF = joinFsPath(candDir, rel, dstPathBuf[..])
+                    if kind == 68u8 {
+                        if dstF.len > 0 { fs.unlink(dstF) }
+                    } else if kind == 65u8 || kind == 77u8 {
+                        let isKd = str.ends_with(rel.as_str(), ".kd")
+                        let srcF = joinFsPath(modRoot, rel, srcPathBuf[..])
+                        if hasSymlinkComponentUnder(modRoot, rel) || srcF.len == 0 || dstF.len == 0 || !isRegularNonSymlink(srcF) {
+                            if isKd {
+                                let n = copyInto(diagOut, b"symlink or non-regular .kd file in workspace refused by --max-cap-delta")
+                                return (false, n)
+                            }
+                            continue
+                        }
+                        let dParent = dirOfPath(dstF, parentBuf[..])
+                        if dParent.len > 0 && dParent != "." {
+                            let _ = fs.mkdir_all(dParent)
+                        }
+                        let rr = stdfs.ReadFileAll(srcF, proofFileReadBuf[..])
+                        if rr.err != 0 || rr.val >= proofFileReadBuf.len {
+                            if isKd {
+                                let n = copyInto(diagOut, b".kd file unreadable or exceeds buffer limit for --max-cap-delta")
+                                return (false, n)
+                            }
+                            continue
+                        }
+                        fs.unlink(dstF)
+                        let _ = fs.write_file(dstF, proofFileReadBuf[0..rr.val])
+                    }
+                }
+            }
+
+            var emptyPkgs: [0]str
+            let pkgCount = discoverTargetPackages(candDir, emptyPkgs[..], proofWsChangedStrs[0..changedCount])
+            for pi in 0..pkgCount {
+                let relPkg = proofPkgBuf[pi][0..proofPkgLens[pi]].as_str()
+                proofPkgBaseTmp = CapSet.{  }
+                proofPkgCandTmp = CapSet.{  }
+                var basePkgBuf: [640]u8
+                let basePkgFull = if relPkg == "." { baseDir } else { joinFsPath(baseDir, relPkg.bytes(), basePkgBuf[..]) }
+                if basePkgFull.len > 0 && fs.exists(basePkgFull) && dirHasKudaFiles(basePkgFull) {
+                    let expArgs = ["explain", "--caps", "--json", relPkg]
+                    var bn = 0usize
+                    if runKudaInDir(baseDir, kudaBin, expArgs[..], proofOutBuf[..], &mut bn) == 0 {
+                        let _ = parseExplainCapsJson(proofOutBuf[0..bn], &mut proofPkgBaseTmp)
+                    }
+                }
+                let expArgs = ["explain", "--caps", "--json", relPkg]
+                var cn = 0usize
+                if runKudaInDir(candDir, kudaBin, expArgs[..], proofOutBuf[..], &mut cn) != 0 ||
+                   !parseExplainCapsJson(proofOutBuf[0..cn], &mut proofPkgCandTmp) {
+                    let n = copyInto(diagOut, b"kuda explain --caps --json failed on modified workspace")
+                    return (false, n)
+                }
+                if !computeCapDelta(&proofPkgBaseTmp, &proofPkgCandTmp, maxCapDelta, &mut proofAddedTmp, &mut proofRemovedTmp) {
+                    var wb = text.NewStringBuilder(diagOut)
+                    let _ = wb.Append("capability escalation rejected (--max-cap-delta=")
+                    let _ = wb.Append(maxCapDelta)
+                    let _ = wb.Append(") in ")
+                    let _ = wb.Append(relPkg)
+                    let _ = wb.Append(": added ")
+                    for k in 0..proofAddedTmp.count {
+                        if k > 0 { let _ = wb.Append(",") }
+                        let _ = wb.Append(proofAddedTmp.items[k][0..proofAddedTmp.lens[k]].as_str())
+                    }
+                    return (false, wb.Len())
+                }
+            }
+        }
+    }
+    return (true, 0)
+}
+
+// ── CLI Subcommand: `inu verify-patch` ───────────────────────────────────────
+
+func verifyPatchCommand(argc: usize) -> i32 uses /env:ro, /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    var opts = VerifyPatchOpts.{
+        baseRef: "HEAD",
+        maxCapDelta: "none",
+    }
+    var i = 2usize
+    while i < argc {
+        let raw = os.argv(i)
+        i += 1
+        if raw == "--help" || raw == "-h" {
+            verifyPatchUsage()
+            return 0
+        }
+        let (flag, eqVal, hasEq) = splitEqFlag(raw)
+        if !hasEq {
+            if flag == "--staged" { opts.staged = true; continue }
+            if flag == "--require-verify" { opts.requireVerify = true; continue }
+            if flag == "--require-zero-alloc" { opts.requireZeroAlloc = true; continue }
+            if flag == "--json" { opts.reportJson = true; continue }
+        }
+        var v = eqVal
+        if !hasEq {
+            if i >= argc || os.argv(i).len == 0 {
+                return failUsage("missing value for verify-patch option; see inu verify-patch --help")
+            }
+            v = os.argv(i)
+            i += 1
+        } else if v.len == 0 {
+            return failUsage("empty option value; see inu verify-patch --help")
+        }
+        if flag == "-C" || flag == "--dir" {
+            opts.dir = v
+        } else if flag == "--base" {
+            if !validGitRefArg(v) {
+                return failUsage("invalid --base git ref")
+            }
+            opts.baseRef = v
+        } else if flag == "--pkg" {
+            if opts.pkgsLen >= MAX_PROOF_PKGS || (!safeRelPath(v.bytes()) && v != ".") {
+                return failUsage("invalid or too many --pkg entries")
+            }
+            opts.pkgs[opts.pkgsLen] = v
+            opts.pkgsLen += 1
+        } else if flag == "--max-cap-delta" {
+            if !validMaxCapDelta(v) {
+                return failUsage("expected none, allow-ro, or any for --max-cap-delta")
+            }
+            opts.maxCapDelta = v
+        } else if flag == "--diff-scope" {
+            if opts.diffScopesLen >= MAX_DIFF_SCOPES || !validDiffScopeGlob(v) {
+                return failUsage("invalid or too many --diff-scope globs")
+            }
+            opts.diffScopes[opts.diffScopesLen] = v
+            opts.diffScopesLen += 1
+        } else if flag == "--egress-tape" {
+            opts.egressTape = v
+        } else {
+            return failUsage("unknown verify-patch option; see inu verify-patch --help")
+        }
+    }
+    if opts.dir.len > 0 && (!fs.exists(opts.dir) || ((fs.mode(opts.dir) ?? 0usize) & MODE_TYPE_MASK) != MODE_DIR) {
+        return failUsage("-C/--dir must be an existing directory")
+    }
+
+    var changedN = 0usize
+    var oosN = 0usize
+    let ok = runVerifyPatch(&opts, &mut proofReceiptScratch, &mut changedN, &mut oosN)
+    let encoded = formatProofReceiptJson(
+        &mut proofReceiptScratch,
+        proofChangedList[0..changedN],
+        proofOutOfScopeList[0..oosN],
+        proofJsonBuf[..],
+    )
+    if opts.reportJson {
+        if encoded.len == 0 {
+            return failUsage("cannot encode proof receipt JSON")
+        }
+        println("{}", encoded.as_str())
+    } else {
+        var cdBuf: [512]u8
+        let cd = formatCapDeltaSummary(&proofReceiptScratch, cdBuf[..])
+        println(
+            "verify-patch {} digest={} verify={}/{} cap_delta={} diff_scope={} zero_alloc={}",
+            if ok { "PASS" } else { "FAIL" },
+            proofReceiptScratch.digest[0..proofReceiptScratch.digestLen].as_str(),
+            proofReceiptScratch.provedBlocks,
+            proofReceiptScratch.verifyBlocksTotal,
+            cd,
+            proofReceiptScratch.diffScopeOk,
+            proofReceiptScratch.zeroAllocOk,
+        )
+        if !ok && proofReceiptScratch.failReasonLen > 0 {
+            eprintln("inu verify-patch: {}", proofReceiptScratch.failReason[0..proofReceiptScratch.failReasonLen].as_str())
+        }
+    }
+    if ok {
+        return 0
+    }
+    return 1
+}

@@ -36,6 +36,14 @@ struct PrOpts {
     bodyFile: str,
     title: str,
     reportJson: bool,
+    proofGate: bool,
+    proofFile: str,
+    egressTape: str,
+    maxCapDelta: str,
+    requireVerify: bool,
+    requireZeroAlloc: bool,
+    diffScopes: [32]str,
+    diffScopesLen: usize,
 }
 
 struct AuthorSec {
@@ -96,6 +104,13 @@ func prUsage() uses /io/stdout:wo {
           --context-file PATH        Author notes file (repeatable, oldest first; Testing/Counters/
                                      Evidence/Not verified/Known gaps sections copied verbatim)
           --from-session WS          Include Cells session verification results & diff from WS
+          --proof-gate               Run `inu verify-patch` over merge-base..head & merge proof table into ## Evidence
+          --proof-file FILE          Merge a pre-computed inu.proof/v1 or provenance receipt into ## Evidence
+          --egress-tape PATH         Bind k8d egress tape SHA-256 into ## Evidence
+          --max-cap-delta MODE       With --proof-gate: none|allow-ro|any (default: none)
+          --require-verify           With --proof-gate: require `kuda verify --json` ok=true
+          --require-zero-alloc       With --proof-gate: require zero allocating functions
+          --diff-scope GLOB          With --proof-gate: allowed changed-file glob (repeatable)
           --template / --no-template Use/validate repo PR template (default: true; or --template=false)
           --breaking=auto|keep|never Breaking Changes section policy (default: auto)
           --strict                   Fail closed (create nothing) on ungrounded claims/numbers/paths
@@ -586,6 +601,98 @@ func stripMarkdownSection(body: []u8, targetLower: str, mut dst: []mut u8) -> us
     return trimmed.len
 }
 
+func appendBytesInto(mut dst: []mut u8, pos: &mut usize, src: []u8) {
+    var p = *pos
+    for i in 0..src.len {
+        if p >= dst.len {
+            break
+        }
+        dst[p] = src[i]
+        p += 1
+    }
+    *pos = p
+}
+
+// Insert a verified `### Proof & Capability Summary` block directly inside the
+// `## Evidence` section (immediately before the next same-or-higher heading,
+// strictly ignoring headings inside fenced code blocks). If no `## Evidence`
+// heading exists, appends a new `## Evidence` section at the end.
+func insertProofEvidenceSection(body: []u8, proofTable: str, mut dst: []mut u8) -> []u8 {
+    let cleanProof = text.TrimAscii(proofTable.bytes())
+    if cleanProof.len == 0 {
+        let n = copyInto(dst, body)
+        return text.TrimAscii(dst[0..n])
+    }
+    var outPos = 0usize
+    var pos = 0usize
+    var inFence = false
+    var fenceChar = 0u8
+    var fenceLen = 0usize
+    var foundEvidence = false
+    var inEvidence = false
+    var evLvl = 0usize
+    var inserted = false
+
+    while pos < body.len {
+        var end = pos
+        while end < body.len && body[end] != 10u8 {
+            end += 1
+        }
+        let line = body[pos..end]
+        let hasNl = end < body.len
+        pos = if hasNl { end + 1 } else { end }
+        let trimmed = text.TrimAscii(line)
+        let isFence = updateFenceState(trimmed, &mut inFence, &mut fenceChar, &mut fenceLen)
+        if !isFence && !inFence {
+            let (lvl, htxt) = parseAtxHeadingLine(trimmed)
+            if lvl > 0 {
+                if inEvidence && lvl <= evLvl {
+                    // Trim trailing whitespace before inserting proof table at end of ## Evidence.
+                    while outPos > 0 && (dst[outPos - 1] == 10u8 || dst[outPos - 1] == 13u8 || dst[outPos - 1] == 32u8 || dst[outPos - 1] == 9u8) {
+                        outPos -= 1
+                    }
+                    appendBytesInto(dst, &mut outPos, b"\n\n")
+                    appendBytesInto(dst, &mut outPos, cleanProof)
+                    appendBytesInto(dst, &mut outPos, b"\n\n")
+                    inserted = true
+                    inEvidence = false
+                } else if !foundEvidence {
+                    var lb: [128]u8
+                    let low = asciiLowerInto(htxt, lb[..])
+                    if low == "evidence" {
+                        foundEvidence = true
+                        inEvidence = true
+                        evLvl = lvl
+                    }
+                }
+            }
+        }
+        appendBytesInto(dst, &mut outPos, line)
+        if hasNl {
+            appendBytesInto(dst, &mut outPos, b"\n")
+        }
+    }
+
+    if !inserted {
+        while outPos > 0 && (dst[outPos - 1] == 10u8 || dst[outPos - 1] == 13u8 || dst[outPos - 1] == 32u8 || dst[outPos - 1] == 9u8) {
+            outPos -= 1
+        }
+        if foundEvidence {
+            if outPos > 0 {
+                appendBytesInto(dst, &mut outPos, b"\n\n")
+            }
+            appendBytesInto(dst, &mut outPos, cleanProof)
+        } else {
+            if outPos > 0 {
+                appendBytesInto(dst, &mut outPos, b"\n\n")
+            }
+            appendBytesInto(dst, &mut outPos, b"## Evidence\n\n")
+            appendBytesInto(dst, &mut outPos, cleanProof)
+        }
+    }
+    return text.TrimAscii(dst[0..outPos])
+}
+
 func applyPrBreakingPolicy(body: []u8, files: []str, policy: str, quiet: bool, mut dst: []mut u8) -> []u8 uses /io/stderr:wo {
     if policy == "keep" {
         let n = copyInto(dst, body)
@@ -914,6 +1021,9 @@ func prCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, 
             if flag == "--template" { opts.useTemplate = true; continue }
             if flag == "--no-template" { opts.useTemplate = false; continue }
             if flag == "--strict" { opts.strict = true; continue }
+            if flag == "--proof-gate" { opts.proofGate = true; continue }
+            if flag == "--require-verify" { opts.requireVerify = true; continue }
+            if flag == "--require-zero-alloc" { opts.requireZeroAlloc = true; continue }
             if flag == "--verbose" { opts.model.verbose = true; continue }
             if flag == "--minimal-output" || flag == "--min" { opts.model.minimal = true; continue }
             if flag == "--json" { opts.reportJson = true; continue }
@@ -982,6 +1092,21 @@ func prCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, 
             opts.contextFilesLen += 1
         } else if flag == "--from-session" {
             opts.fromSession = v
+        } else if flag == "--proof-file" {
+            opts.proofFile = v
+        } else if flag == "--egress-tape" {
+            opts.egressTape = v
+        } else if flag == "--max-cap-delta" {
+            if !validMaxCapDelta(v) {
+                return failUsage("expected none, allow-ro, or any for --max-cap-delta")
+            }
+            opts.maxCapDelta = v
+        } else if flag == "--diff-scope" {
+            if opts.diffScopesLen >= MAX_DIFF_SCOPES || !validDiffScopeGlob(v) {
+                return failUsage("invalid or too many --diff-scope globs")
+            }
+            opts.diffScopes[opts.diffScopesLen] = v
+            opts.diffScopesLen += 1
         } else if flag == "--breaking" {
             if v != "auto" && v != "keep" && v != "never" {
                 return failUsage("expected --breaking=auto, keep, or never")
@@ -1216,6 +1341,54 @@ func prCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, 
         }
     }
 
+    // Evaluate --proof-gate / --proof-file / --egress-tape upfront before spending model tokens.
+    proofReceiptScratch = ProofReceipt.{  }
+    var proofEvTable = ""
+    if opts.proofGate {
+        var vOpts = VerifyPatchOpts.{
+            dir: opts.dir,
+            baseRef: mergeBase,
+            headRef: headRef,
+            maxCapDelta: if opts.maxCapDelta.len > 0 { opts.maxCapDelta } else { "none" },
+            requireVerify: opts.requireVerify,
+            requireZeroAlloc: opts.requireZeroAlloc,
+            diffScopesLen: opts.diffScopesLen,
+            egressTape: opts.egressTape,
+        }
+        for si in 0..opts.diffScopesLen {
+            vOpts.diffScopes[si] = opts.diffScopes[si]
+        }
+        var chN = 0usize
+        var oosN = 0usize
+        let pOk = runVerifyPatch(&vOpts, &mut proofReceiptScratch, &mut chN, &mut oosN)
+        let _ = formatProofReceiptJson(&mut proofReceiptScratch, proofChangedList[0..chN], proofOutOfScopeList[0..oosN], proofJsonBuf[..])
+        if !pOk {
+            eprintln("inu pr: blocked by --proof-gate ({})", proofReceiptScratch.failReason[0..proofReceiptScratch.failReasonLen].as_str())
+            return 1
+        }
+    } else if opts.proofFile.len > 0 {
+        if !isRegularNonSymlink(opts.proofFile) {
+            eprintln("inu pr: --proof-file not found or symlink refused")
+            return 1
+        }
+        let pn = stdfs.ReadFileAll(opts.proofFile, proofFileReadBuf[..]) ?? 0usize
+        let provKey = os.env("EUSOCIA_PROVENANCE_KEY") ?? ""
+        if pn == 0 || pn >= proofFileReadBuf.len || !parseProofReceiptJsonWithKey(proofFileReadBuf[0..pn], provKey.bytes(), &mut proofReceiptScratch) || !proofReceiptScratch.ok {
+            eprintln("inu pr: --proof-file is invalid or has ok=false")
+            return 1
+        }
+    }
+    if opts.egressTape.len > 0 && proofReceiptScratch.egressTapeShaLen == 0 {
+        if !hashRegularNonSymlinkFile(opts.egressTape, proofReceiptScratch.egressTapeSha[..]) {
+            eprintln("inu pr: --egress-tape not found or symlink refused")
+            return 1
+        }
+        proofReceiptScratch.egressTapeShaLen = 64
+    }
+    if (proofReceiptScratch.valid && proofReceiptScratch.digestLen > 0) || proofReceiptScratch.egressTapeShaLen == 64 {
+        proofEvTable = formatProofEvidenceTable(&proofReceiptScratch, proofEvidenceBuf[..])
+    }
+
     // Discover PR template when --template=true.
     prTemplateHeadingCount = 0
     prTemplateCheckCount = 0
@@ -1379,6 +1552,10 @@ func prCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, 
             let _ = sa.Append(prTemplateBuf[0..tmplLen].as_str())
             let _ = sa.Append("\n")
         }
+        if proofEvTable.len > 0 {
+            let _ = sa.Append(proofEvTable)
+            let _ = sa.Append("\n")
+        }
         let _ = sa.Append(notesWb.Bytes().as_str())
         let _ = sa.Append("\n")
         let _ = sa.Append(sessionCtxBuf[0..sessLen].as_str())
@@ -1424,7 +1601,12 @@ func prCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, 
 
         // Apply --breaking policy and merge verbatim author sections word for word.
         let afterBreak = applyPrBreakingPolicy(genBody.bytes(), changedFiles, opts.breaking, opts.model.minimal, prAfterBreakBuf[..])
-        let merged = mergeVerbatimAuthorSections(afterBreak, prBodyFinalBuf[..])
+        var merged = mergeVerbatimAuthorSections(afterBreak, prBodyFinalBuf[..])
+        if proofEvTable.len > 0 {
+            // Insert verified Proof & Capability Summary directly inside ## Evidence (before trailing sections).
+            let evMergedLen = copyInto(prMergeBaseBuf[..], merged)
+            merged = insertProofEvidenceSection(prMergeBaseBuf[0..evMergedLen], proofEvTable, prBodyFinalBuf[..])
+        }
         if opts.useTemplate && hasTmpl {
             let (okT, errT) = validateBodyAgainstTemplate(merged)
             if !okT {

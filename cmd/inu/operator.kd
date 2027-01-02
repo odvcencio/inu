@@ -49,17 +49,12 @@ func doctor() -> i32 uses /proc:exec, /fs:ro, /env:ro, /io/stderr:wo, /io/stdout
     println("{}", response[0..responseLen].as_str())
 
     var tb: [512]u8
+    var kudaBuf: [512]u8
     let gitBin = whichTool("git", tb[..])
     println("tool git: {}", if gitBin.len > 0 { gitBin } else { "missing" })
     let ghBin = whichTool("gh", tb[..])
     println("tool gh: {}", if ghBin.len > 0 { ghBin } else { "missing" })
-    let kudaEnv = os.env("INU_KUDA") ?? ""
-    var kudaPath = ""
-    if kudaEnv.len > 0 && safePath(kudaEnv) && fs.exists(kudaEnv) {
-        kudaPath = kudaEnv
-    } else {
-        kudaPath = whichTool("kuda", tb[..])
-    }
+    let kudaPath = resolveKudaTool(kudaBuf[..])
     println("tool kuda: {}", if kudaPath.len > 0 { kudaPath } else { "missing" })
 
     // Provider readiness checks (presence only; NEVER print secret/key values).
@@ -90,6 +85,25 @@ func doctor() -> i32 uses /proc:exec, /fs:ro, /env:ro, /io/stderr:wo, /io/stdout
             println("provider bedrock: not configured (set AWS_BEARER_TOKEN_BEDROCK, AWS_ACCESS_KEY_ID+AWS_SECRET_ACCESS_KEY, or ~/.aws/credentials)")
         }
     }
+
+    // Frontier readiness checks (kuda explain --caps, kuda verify, cells policy).
+    if kudaPath.len > 0 {
+        let expHelp = [kudaPath, "explain", "--help"]
+        var en = 0usize
+        let erc = proc.run("/usr/bin/env", expHelp[..], b"", proofAuxBuf[..], &mut en, 5000) ?? 125i32
+        let expReady = erc == 0 && str.contains(proofAuxBuf[0..en].as_str(), "--caps")
+        println("check kuda explain --caps: {}", if expReady { "ready" } else { "unavailable" })
+
+        let verHelp = [kudaPath, "verify", "--help"]
+        var vn = 0usize
+        let vrc = proc.run("/usr/bin/env", verHelp[..], b"", proofAuxBuf[..], &mut vn, 5000) ?? 125i32
+        let verReady = vrc == 0 || str.contains(proofAuxBuf[0..vn].as_str(), "verify")
+        println("check kuda verify: {}", if verReady { "ready" } else { "unavailable" })
+    } else {
+        println("check kuda explain --caps: unavailable (kuda not found)")
+        println("check kuda verify: unavailable (kuda not found)")
+    }
+    println("check cells policy: {}", if cellsSupportsCapPolicy() { "ready" } else { "not available (upgrade cells to v0.11.0+)" })
     return status
 }
 

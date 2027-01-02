@@ -31,6 +31,14 @@ struct CommitOpts {
     strict: bool,
     reportJson: bool,
     approvedDigest: str,
+    proofGate: bool,
+    proofFile: str,
+    egressTape: str,
+    maxCapDelta: str,
+    requireVerify: bool,
+    requireZeroAlloc: bool,
+    diffScopes: [32]str,
+    diffScopesLen: usize,
 }
 
 struct ParsedCommit {
@@ -109,6 +117,13 @@ func commitUsage() uses /io/stdout:wo {
           --force-with-lease         With --squash --push: push rewritten branch via --force-with-lease
           --from-session WS          Include Cells workspace diff & journal summary from session WS
           --strict                   Fail closed on ungrounded files/numbers, chatter, or hygiene errors
+          --proof-gate               Run `inu verify-patch --staged` before committing & attach proof trailers
+          --proof-file FILE          Attach a pre-computed inu.proof/v1 receipt's trailers (must be ok=true)
+          --egress-tape PATH         Attach Inu-Egress-Tape SHA-256 trailer from a k8d egress tape
+          --max-cap-delta MODE       With --proof-gate: none|allow-ro|any (default: none)
+          --require-verify           With --proof-gate: require `kuda verify --json` ok=true
+          --require-zero-alloc       With --proof-gate: require zero allocating functions
+          --diff-scope GLOB          With --proof-gate: allowed changed-file glob (repeatable)
           --cursor [MODEL]           Use Cursor CLI read-only (--mode ask) backend (default: muse-ember-1.1-high)
           --openrouter [MODEL]       Use OpenRouter native HTTPS (OPENROUTER_API_KEY) or egress.sock
           --bedrock [MODEL]          Use AWS Bedrock Converse native HTTPS (SigV4 / Bearer) or egress.sock
@@ -305,7 +320,12 @@ func stripInuTrailers(msg: str, mut dst: []mut u8) -> str {
         let line = data[pos..end]
         pos = end + 1
         let trimmed = text.TrimAscii(line).as_str()
-        if str.starts_with(trimmed, "Inu-Change-Digest:") || str.starts_with(trimmed, "Inu-Change-Stats:") {
+        if str.starts_with(trimmed, "Inu-Change-Digest:") ||
+           str.starts_with(trimmed, "Inu-Change-Stats:") ||
+           str.starts_with(trimmed, "Inu-Proof-Digest:") ||
+           str.starts_with(trimmed, "Inu-Verify-Blocks:") ||
+           str.starts_with(trimmed, "Inu-Cap-Delta:") ||
+           str.starts_with(trimmed, "Inu-Egress-Tape:") {
             continue
         }
         let _ = wb.Append(line.as_str())
@@ -339,6 +359,17 @@ func formatCommitMessage(
     pc: &ParsedCommit,
     meta: &ChangeMetadata,
     addTrailer: bool,
+    mut dst: []mut u8,
+) -> str {
+    let emptyProof = ProofReceipt.{  }
+    return formatCommitMessageWithProof(pc, meta, addTrailer, &emptyProof, dst)
+}
+
+func formatCommitMessageWithProof(
+    pc: &ParsedCommit,
+    meta: &ChangeMetadata,
+    addTrailer: bool,
+    proof: &ProofReceipt,
     mut dst: []mut u8,
 ) -> str {
     var wb = text.NewStringBuilder(dst)
@@ -400,6 +431,15 @@ func formatCommitMessage(
         let _ = wb.Append(" binaries=")
         let _ = wb.AppendU64(meta.binaryFiles)
         let _ = wb.Append("\n")
+    }
+    if (proof.valid && proof.digestLen > 0) || proof.egressTapeShaLen == 64 {
+        let tr = formatProofCommitTrailers(proof, proofTrailerBuf[..])
+        if tr.len > 0 {
+            if !(addTrailer && meta.valid) {
+                let _ = wb.Append("\n")
+            }
+            let _ = wb.Append(tr)
+        }
     }
     return wb.String()
 }
@@ -1003,6 +1043,50 @@ func executeCommitGroup(opts: &CommitOpts, squashSubjects: []u8) -> i32 uses /ne
         return 1
     }
 
+    // Run proof gate or load precomputed proof receipt & optional egress tape BEFORE calling any model.
+    proofReceiptScratch = ProofReceipt.{  }
+    if opts.proofGate {
+        var vOpts = VerifyPatchOpts.{
+            dir: opts.dir,
+            baseRef: "HEAD",
+            staged: true,
+            maxCapDelta: if opts.maxCapDelta.len > 0 { opts.maxCapDelta } else { "none" },
+            requireVerify: opts.requireVerify,
+            requireZeroAlloc: opts.requireZeroAlloc,
+            diffScopesLen: opts.diffScopesLen,
+            egressTape: opts.egressTape,
+        }
+        for si in 0..opts.diffScopesLen {
+            vOpts.diffScopes[si] = opts.diffScopes[si]
+        }
+        var chN = 0usize
+        var oosN = 0usize
+        let pOk = runVerifyPatch(&vOpts, &mut proofReceiptScratch, &mut chN, &mut oosN)
+        let _ = formatProofReceiptJson(&mut proofReceiptScratch, proofChangedList[0..chN], proofOutOfScopeList[0..oosN], proofJsonBuf[..])
+        if !pOk {
+            eprintln("inu commit: blocked by --proof-gate ({})", proofReceiptScratch.failReason[0..proofReceiptScratch.failReasonLen].as_str())
+            return 1
+        }
+    } else if opts.proofFile.len > 0 {
+        if !isRegularNonSymlink(opts.proofFile) {
+            eprintln("inu commit: --proof-file not found or symlink refused")
+            return 1
+        }
+        let pn = stdfs.ReadFileAll(opts.proofFile, proofFileReadBuf[..]) ?? 0usize
+        let provKey = os.env("EUSOCIA_PROVENANCE_KEY") ?? ""
+        if pn == 0 || pn >= proofFileReadBuf.len || !parseProofReceiptJsonWithKey(proofFileReadBuf[0..pn], provKey.bytes(), &mut proofReceiptScratch) || !proofReceiptScratch.ok {
+            eprintln("inu commit: --proof-file is invalid or has ok=false")
+            return 1
+        }
+    }
+    if opts.egressTape.len > 0 && proofReceiptScratch.egressTapeShaLen == 0 {
+        if !hashRegularNonSymlinkFile(opts.egressTape, proofReceiptScratch.egressTapeSha[..]) {
+            eprintln("inu commit: --egress-tape not found or symlink refused")
+            return 1
+        }
+        proofReceiptScratch.egressTapeShaLen = 64
+    }
+
     // Build prompt & grounding sources.
     let userPrompt = buildCommitUserPrompt(stagedFiles, gitDiffBuf[0..diffLen], squashSubjects, sessionCtxBuf[0..sessLen], commitUserPromptBuf[..])
     var sa = text.NewStringBuilder(commitSourceAllBuf[..])
@@ -1033,7 +1117,7 @@ func executeCommitGroup(opts: &CommitOpts, squashSubjects: []u8) -> i32 uses /ne
         return 1
     }
     applyCommitBreakingPolicy(&mut pc, stagedFiles, opts.breaking, opts.model.minimal)
-    let formatted = formatCommitMessage(&pc, &meta, opts.contextTrailer && meta.valid, commitMsgBuf[..])
+    let formatted = formatCommitMessageWithProof(&pc, &meta, opts.contextTrailer && meta.valid, &proofReceiptScratch, commitMsgBuf[..])
     if formatted.len == 0 {
         eprintln("inu commit: failed formatting commit message")
         return 1
@@ -1453,6 +1537,9 @@ func commitCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:
             if flag == "--force" { opts.force = true; continue }
             if flag == "--force-with-lease" { opts.forceWithLease = true; continue }
             if flag == "--strict" { opts.strict = true; continue }
+            if flag == "--proof-gate" { opts.proofGate = true; continue }
+            if flag == "--require-verify" { opts.requireVerify = true; continue }
+            if flag == "--require-zero-alloc" { opts.requireZeroAlloc = true; continue }
             if flag == "--verbose" { opts.model.verbose = true; continue }
             if flag == "--minimal-output" || flag == "--min" { opts.model.minimal = true; continue }
             if flag == "--json" { opts.reportJson = true; continue }
@@ -1541,6 +1628,21 @@ func commitCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:
             opts.squashBase = v
         } else if flag == "--from-session" {
             opts.fromSession = v
+        } else if flag == "--proof-file" {
+            opts.proofFile = v
+        } else if flag == "--egress-tape" {
+            opts.egressTape = v
+        } else if flag == "--max-cap-delta" {
+            if !validMaxCapDelta(v) {
+                return failUsage("expected none, allow-ro, or any for --max-cap-delta")
+            }
+            opts.maxCapDelta = v
+        } else if flag == "--diff-scope" {
+            if opts.diffScopesLen >= MAX_DIFF_SCOPES || !validDiffScopeGlob(v) {
+                return failUsage("invalid or too many --diff-scope globs")
+            }
+            opts.diffScopes[opts.diffScopesLen] = v
+            opts.diffScopesLen += 1
         } else if flag == "--backend" {
             if opts.model.backend.len > 0 {
                 return failUsage("choose only one backend")

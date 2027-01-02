@@ -204,6 +204,21 @@ INU_PORT=8421 dist/inu-live swarm --reasoning medium
 
 Every tool and adapter uses `cells ws run --tier=<1|2> --min-tier=<1|2> --network=none` (default `--tier=1`; never silently downgrading). Inu has no host fallback. The supervisor, external controller and Eusocia scheduler run outside Cells. Use trusted installations on your path and keep Cells state outside the project. Workers see project files, including any secrets stored there. Tier 1 shares the host kernel; `--tier=2 --warm` runs inside isolated KVM microVMs via `cells-vm-zygote`.
 
+## Proof-Carrying Patch Verification, Multi-Model Forking & Tiered Escalation (v0.8)
+
+- **Proof-Carrying Patch Verification (`inu verify-patch`)**:
+  - `inu verify-patch [-C DIR] [--base REF] [--staged] [--pkg PATH] [--max-cap-delta none|allow-ro|any] [--require-verify] [--require-zero-alloc] [--diff-scope GLOB] [--egress-tape PATH] [--json]`
+  - Compares `kuda explain --caps --json` on clean base vs candidate trees (zero repository mutation), enforces capability-delta limits (`none` / `allow-ro` / `any`), counts `kuda verify --json` `PROVED` blocks, validates `kuda build --facts` zero-allocation, checks `--diff-scope` globs, and emits a content-addressed `inu.proof/v1` JSON receipt.
+  - Pass `--cap-policy FILE` (`cells.policy/v1`) or `--derive-sandbox` (deriving from `cells policy derive` / `kuda explain --caps --json`), plus `--max-cap-delta` and `--diff-scope` to `inu -p` / `inu run` to enforce least-privilege sandboxing and post-run capability/scope gates.
+  - Pass `--proof-gate` (or `--proof-file FILE` / `--egress-tape PATH`) to `inu commit` (attaches `Inu-Proof-Digest`, `Inu-Verify-Blocks`, `Inu-Cap-Delta`, `Inu-Egress-Tape` trailers; fails closed on violations) and `inu pr` (merges a verified **Proof & Capability Summary** table cleanly into `## Evidence`, 100% grounded under `--strict`).
+- **Mid-Run Multi-Model Forking & Unified `eusocia.tape/v1` Export**:
+  - `inu replay TARGET --from-step N --fork SPEC1,SPEC2,... [--dir PATH] [--tier=1|2] [--warm] [--kuda] [--verify CMD] [--json]` replays steps `0..N-1` offline once, branches CoW workspaces via `cells ws branch`, runs all specified backends/models in parallel (`cursor:...`, `openrouter:...`, `bedrock:...`, `codex`, `claude`, `local:...`, `harness:/abs/path`), compares diffs/verifications/tokens/timings, and tears down workspaces cleanly.
+  - `inu tape export SESSION --format eusocia [--egress-tape PATH] [-o FILE]` exports a canonical `eusocia.tape/v1` tape with `agent_tape_sha256`, `payload_sha256`, and optional HMAC-SHA256 (`EUSOCIA_PROVENANCE_KEY`) consumable directly by `eusocia replay` and `eusocia diff-runs`.
+- **Cost-Aware Tiered Escalation & Precedent Memory**:
+  - `--escalate <backend[:model]>` on `inu -p` / `inu run` runs the primary backend first and escalates automatically to the secondary backend in a clean Cells workspace if verification, capability-delta, or diff-scope checks fail (injecting a secret-scrubbed failure diagnostic and reporting combined token/timing telemetry).
+  - `--context-file FILE` on `inu -p` / `inu run` injects bounded, HTML-comment-sanitized engineering precedent (e.g. from `eusocia memory recall`), failing closed before workspace creation if any secret pattern is detected.
+  - `inu doctor` additionally reports `kuda explain --caps`, `kuda verify`, and `cells policy` readiness.
+
 ## Grounded Commits, Pull Requests & Multi-Provider Backends (v0.7.1)
 
 `inu commit`, `inu pr`, and the native Inu agent loop (`inu -p`, `run`, `chat`, `plan`, `review`, `execute`, `resume`, `swarm`, `replay --from-step`) share a unified 100% pure-Kuda backend layer — with all workspace tool execution staying isolated inside Cells and zero secrets leaked to stderr, traces, tapes, or git messages:

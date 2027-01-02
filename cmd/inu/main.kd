@@ -45,6 +45,16 @@ struct Config {
     fromStep: u64,
     overridePrompt: str,
     baseDir: str,
+    capPolicy: str,
+    deriveSandbox: bool,
+    maxCapDelta: str,
+    diffScopes: [32]str,
+    diffScopesLen: usize,
+    forkSpecs: str,
+    escalate: str,
+    contextFiles: [8]str,
+    contextFilesLen: usize,
+    suppressEmit: bool,
 }
 
 struct Task {
@@ -72,10 +82,11 @@ func usage() uses /io/stdout:wo {
         inu execute ID [--local M | --openrouter [M] | --bedrock [M] | --codex [M] | --claude [M] | --cursor [M] | --model P | --stdio] [--tier=1|2] [--warm]
         inu resume ID [-p FOLLOWUP] [--local M | --openrouter [M] | --bedrock [M] | --codex [M] | --claude [M] | --cursor [M] | --model P | --stdio] [--tier=1|2] [--warm]
         inu session list | session status ID | session export ID | session trace ID
-        inu tape export ID [-o FILE]
-        inu replay TARGET [--from-step N] [--override-prompt TEXT] [--dir PATH] [--tier=1|2] [--warm] [--json]
-        inu commit [-C DIR] [--paths PATH] [--exclusive] [--split | --squash REF] [--strict] [--dry-run] [--yes]
-        inu pr [-C DIR] [--base B] [--head H] [--context-file FILE] [--template] [--strict] [--dry-run] [--yes]
+        inu tape export ID [--format inu|eusocia] [--egress-tape PATH] [-o FILE]
+        inu replay TARGET [--from-step N] [--fork SPEC1,SPEC2,...] [--override-prompt TEXT] [--dir PATH] [--tier=1|2] [--warm] [--json]
+        inu verify-patch [-C DIR] [--base REF] [--staged] [--max-cap-delta none|allow-ro|any] [--require-verify] [--require-zero-alloc] [--diff-scope GLOB] [--json]
+        inu commit [-C DIR] [--paths PATH] [--exclusive] [--split | --squash REF] [--proof-gate] [--strict] [--dry-run] [--yes]
+        inu pr [-C DIR] [--base B] [--head H] [--context-file FILE] [--proof-gate | --proof-file F] [--template] [--strict] [--dry-run] [--yes]
         inu doctor | info
         inu swarm [--local M | --openrouter [M] | --bedrock [M] | --codex [M] | --claude [M] | --cursor [M] | --harness P | --model P] [--tier=1|2] [--warm] [--concurrency N] [--emit]
 
@@ -119,7 +130,14 @@ func usage() uses /io/stdout:wo {
         --verify COMMAND requires a successful check inside the cell before finishing.
         --ack-pending resumes after inspecting a tool with an unknown outcome.
         --from-step N replays steps 0..N-1 offline then forks to a live backend from step N.
+        --fork SPEC1,SPEC2,... replays 0..N-1 once, then branches and runs multiple backends in parallel.
         --override-prompt TEXT supplies a new prompt when forking with --from-step N.
+        --escalate SPEC runs primary backend first, escalating to SPEC on verification/gate failure.
+        --cap-policy FILE forwards a validated cells.policy/v1 sandbox policy to cells ws run.
+        --derive-sandbox derives a least-privilege cells.policy/v1 from the project's Kuda uses.
+        --max-cap-delta MODE enforces none|allow-ro|any capability-delta ceiling before accepting final output.
+        --diff-scope GLOB restricts modified workspace files to matching globs (repeatable).
+        --context-file FILE injects secret-scrubbed historical precedent context (repeatable, fails closed on secrets).
         """)
 }
 
@@ -230,7 +248,7 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
             return 0
         }
         if arg == "--version" {
-            println("inu 0.7.1")
+            println("inu 0.8.0")
             return 0
         }
         if arg == "doctor" {
@@ -239,10 +257,21 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
         if arg == "info" {
             let envB = os.env("INU_BACKEND") ?? ""
             let defBackend = if envB.len > 0 { envB } else { "cursor" }
-            println("inu 0.7.1   Cells tier 1|2   network none   tool budget off   session deadline off")
+            println("inu 0.8.0   Cells tier 1|2   network none   tool budget off   session deadline off")
             println("default commit/pr backend {} (cursor={}, openrouter={}, bedrock={})", defBackend, defaultCursorModel(), defaultOpenRouterModel(), defaultBedrockModel())
             println("session root {}", stateDir())
             return 0
+        }
+        if arg == "verify-patch" {
+            return verifyPatchCommand(argc)
+        }
+        if arg == "_fork-harness" {
+            if argc < 3 {
+                return failUsage("expected workspace ID for _fork-harness")
+            }
+            cfg.mode = "fork-harness"
+            cfg.session = os.argv(2)
+            i = 3
         }
         if arg == "commit" {
             return commitCommand(argc)
@@ -316,6 +345,10 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
             }
             if flag == "--kuda" && cfg.mode != "assign" {
                 cfg.kuda = true
+                continue
+            }
+            if flag == "--derive-sandbox" && cfg.mode != "assign" {
+                cfg.deriveSandbox = true
                 continue
             }
             if flag == "--ack-pending" && cfg.mode == "resume" {
@@ -395,12 +428,35 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
             cfg.overridePrompt = v
         } else if flag == "--dir" && cfg.mode == "replay" && cfg.baseDir.len == 0 {
             cfg.baseDir = v
+        } else if flag == "--fork" && cfg.mode == "replay" && cfg.forkSpecs.len == 0 {
+            cfg.forkSpecs = v
+        } else if flag == "--escalate" && (cfg.mode == "prompt" || cfg.mode == "run") && cfg.escalate.len == 0 {
+            cfg.escalate = v
+        } else if flag == "--cap-policy" && cfg.mode != "assign" && cfg.capPolicy.len == 0 {
+            cfg.capPolicy = v
+        } else if flag == "--max-cap-delta" && cfg.mode != "assign" && cfg.maxCapDelta.len == 0 {
+            if !validMaxCapDelta(v) {
+                return failUsage("expected none, allow-ro, or any for --max-cap-delta")
+            }
+            cfg.maxCapDelta = v
+        } else if flag == "--diff-scope" && cfg.mode != "assign" {
+            if cfg.diffScopesLen >= MAX_DIFF_SCOPES || !validDiffScopeGlob(v) {
+                return failUsage("invalid or too many --diff-scope globs")
+            }
+            cfg.diffScopes[cfg.diffScopesLen] = v
+            cfg.diffScopesLen += 1
+        } else if flag == "--context-file" && (cfg.mode == "prompt" || cfg.mode == "run") {
+            if cfg.contextFilesLen >= MAX_AGENT_CONTEXT_FILES {
+                return failUsage("too many --context-file entries (max 8)")
+            }
+            cfg.contextFiles[cfg.contextFilesLen] = v
+            cfg.contextFilesLen += 1
         } else if flag == "--coordinator" && cfg.coordinator.len == 0 && (cfg.mode == "swarm" || cfg.mode == "run" || cfg.mode == "resume" || cfg.mode == "replay") {
             if !safePath(v) || !fs.exists(v) {
                 return failUsage("expected an absolute path to a trusted coordinator")
             }
             cfg.coordinator = v
-        } else if flag == "--verify" && (cfg.mode == "run" || cfg.mode == "resume" || cfg.mode == "prompt" || cfg.mode == "replay") && cfg.intent.len == 0 && cfg.verification.len == 0 {
+        } else if flag == "--verify" && (cfg.mode == "run" || cfg.mode == "resume" || cfg.mode == "prompt" || cfg.mode == "replay" || cfg.mode == "fork-harness") && cfg.intent.len == 0 && cfg.verification.len == 0 {
             if v.len > 1600 {
                 return failUsage("verification command too long")
             }
@@ -473,7 +529,7 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
             cfg.followup = v
         } else if flag == "--after" && cfg.mode == "assign" && t.after.len == 0 {
             t.after = v
-        } else if flag == "-p" && (cfg.mode == "assign" || cfg.mode == "prompt") && t.prompt.len == 0 {
+        } else if flag == "-p" && (cfg.mode == "assign" || cfg.mode == "prompt" || cfg.mode == "fork-harness") && t.prompt.len == 0 {
             t.prompt = v
         } else if flag == "--ticket" && cfg.backend != "--stdio" && cfg.mode == "run" && cfg.ticket.len == 0 {
             cfg.ticket = v
@@ -489,7 +545,13 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
         }
     }
 
-    // Fail-closed validation of Tier-2 warm KVM & capability/egress sockets.
+    // Fail-closed validation of Tier-2 warm KVM, cap-policy & capability/egress sockets.
+    if cfg.capPolicy.len > 0 && cfg.deriveSandbox {
+        return failUsage("cannot combine --cap-policy and --derive-sandbox")
+    }
+    if cfg.capPolicy.len > 0 && !validCapPolicyFile(cfg.capPolicy) {
+        return failUsage("--cap-policy must be an existing absolute non-symlink cells.policy/v1 JSON file")
+    }
     if (cfg.warm || cfg.vmPoolSock.len > 0) && cfg.tier != "2" {
         return failUsage("--warm and --vm-pool-sock require --tier=2")
     }
@@ -529,6 +591,15 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
         if cfg.overridePrompt.len > 0 && !cfg.hasFromStep {
             return failUsage("--override-prompt requires --from-step N")
         }
+        if cfg.forkSpecs.len > 0 {
+            if !cfg.hasFromStep {
+                return failUsage("--fork requires --from-step N")
+            }
+            if backendSet {
+                return failUsage("--fork cannot be combined with a single backend flag")
+            }
+            return replayCommand(&cfg)
+        }
         if !cfg.hasFromStep {
             if backendSet || cfg.backend.len > 0 || cfg.driver.len > 0 || cfg.coordinator.len > 0 || cfg.verification.len > 0 || cfg.effort.len > 0 || cfg.peer.len > 0 || cfg.egressUrl.len > 0 || cfg.egressModelSock.len > 0 || cfg.egressGateway.len > 0 || cfg.trace {
                 return failUsage("offline replay makes zero LLM calls; pass --from-step N to fork to a live backend")
@@ -541,7 +612,7 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
                 cfg.backend = "--harness"
                 cfg.driver = envHarness
             } else {
-                return failUsage("--from-step requires a backend (--local, --openrouter, --bedrock, --codex, --claude, --cursor, --model, --harness, or --stdio)")
+                return failUsage("--from-step requires a backend (--local, --openrouter, --bedrock, --codex, --claude, --cursor, --model, --harness, --stdio, or --fork)")
             }
         }
     }
@@ -561,7 +632,7 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
     if cfg.mode == "swarm" && cfg.progress {
         return failUsage("use Eusocia run history for swarm progress")
     }
-    if cfg.backend == "--harness" && (cfg.mode == "chat" || cfg.mode == "resume" || cfg.intent.len > 0 || cfg.verification.len > 0 || cfg.maxArg.len > 0) {
+    if cfg.backend == "--harness" && (cfg.mode == "chat" || cfg.mode == "resume" || cfg.intent.len > 0 || cfg.maxArg.len > 0 || (cfg.verification.len > 0 && cfg.escalate.len == 0 && cfg.mode != "fork-harness")) {
         return failUsage("choose --stdio, --model PATH, or a host LLM backend for the tool loop")
     }
     if cfg.backend == "--local" {
@@ -579,6 +650,12 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
         if !safePath(cfg.driver) || !fs.exists(cfg.driver) {
             return failUsage("set --local, --openrouter, --bedrock, --codex, --claude, --cursor, --harness PATH or --model PATH")
         }
+    }
+    if cfg.mode == "fork-harness" {
+        if !validTask(&t) {
+            return failUsage("invalid task for _fork-harness")
+        }
+        return runForkHarnessWorker(&cfg, &t)
     }
     if cfg.mode == "replay" {
         return replayCommand(&cfg)
@@ -644,6 +721,9 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
         }
         println("{}", line.as_str())
         return 0
+    }
+    if cfg.escalate.len > 0 {
+        return runTaskWithEscalation(&cfg, &t)
     }
     return runTask(&cfg, &t)
 }
