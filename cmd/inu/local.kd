@@ -14,6 +14,8 @@ var egressWire: [524288]u8
 
 var egressRaw: [262144]u8
 
+var agentPromptMergedBuf: [28672]u8
+
 var peakBatch: u64
 
 var sharedSteps: u64
@@ -297,15 +299,19 @@ func parseOpenAIChatReply(cfg: &Config, space: str, effort: str, replyBody: []u8
         peakBatch = json.ReadU64(value(timing, "peak_batch")) ?? 0u64
         sharedSteps = json.ReadU64(value(timing, "batched_steps")) ?? 0u64
     }
-    if cfg.progress {
-        let usage = value(replyBody, "usage")
-        if usage.len > 0 {
-            let inputCount = json.ReadU64(value(usage, "prompt_tokens")) ?? 0u64
+    let usage = value(replyBody, "usage")
+    if usage.len > 0 {
+        let inputCount = json.ReadU64(value(usage, "prompt_tokens")) ?? 0u64
+        let outputCount = json.ReadU64(value(usage, "completion_tokens")) ?? 0u64
+        sessionInputTokens += inputCount
+        sessionOutputTokens += outputCount
+        if cfg.progress {
             let reused = json.ReadU64(value(value(usage, "prompt_tokens_details"), "cached_tokens")) ?? 0u64
             let reasoning = json.ReadU64(value(value(usage, "completion_tokens_details"), "reasoning_tokens")) ?? 0u64
-            let outputCount = json.ReadU64(value(usage, "completion_tokens")) ?? 0u64
             eprintln("inu: tokens {} prompt ({} cached), {} completion ({} reasoning)", inputCount, reused, outputCount, reasoning)
         }
+    }
+    if cfg.progress {
         if peakBatch > 0 {
             eprintln("inu: Glimmer peak batch {}, {} shared decode steps", peakBatch, sharedSteps)
         }
@@ -346,11 +352,13 @@ func parseOpenAIChatReply(cfg: &Config, space: str, effort: str, replyBody: []u8
 }
 
 func parseAnthropicReply(cfg: &Config, replyBody: []u8) -> bool uses /io/stderr:wo {
-    if cfg.progress {
-        let usage = value(replyBody, "usage")
-        if usage.len > 0 {
-            let inputCount = json.ReadU64(value(usage, "input_tokens")) ?? 0u64
-            let outputCount = json.ReadU64(value(usage, "output_tokens")) ?? 0u64
+    let usage = value(replyBody, "usage")
+    if usage.len > 0 {
+        let inputCount = json.ReadU64(value(usage, "input_tokens")) ?? 0u64
+        let outputCount = json.ReadU64(value(usage, "output_tokens")) ?? 0u64
+        sessionInputTokens += inputCount
+        sessionOutputTokens += outputCount
+        if cfg.progress {
             eprintln("inu: tokens {} input, {} output", inputCount, outputCount)
         }
     }
@@ -422,7 +430,23 @@ func buildAgentSystemPrompt(cfg: &Config, mut scriptBuf: []mut u8, mut promptBuf
         }
     }
     if cfg.coordinator.len > 0 {
-        return concat(base, "\nA coordinator is available. To ask it a question use {\"ask\":\"your question\"}. Its reply arrives as a user step. Follow the latest user instruction before finishing.", promptBuf)
+        let merged = concat(base, "\nA coordinator is available. To ask it a question use {\"ask\":\"your question\"}. Its reply arrives as a user step. Follow the latest user instruction before finishing.", promptBuf)
+        if merged.len > 0 {
+            base = merged
+        }
+    }
+    if agentContextLen > 0 || agentEscHintLen > 0 {
+        var wb = text.NewStringBuilder(agentPromptMergedBuf[..])
+        let _ = wb.Append(base)
+        if agentContextLen > 0 {
+            let _ = wb.Append("\n\n")
+            let _ = wb.Append(agentContextBuf[0..agentContextLen].as_str())
+        }
+        if agentEscHintLen > 0 {
+            let _ = wb.Append("\n")
+            let _ = wb.Append(agentEscHintBuf[0..agentEscHintLen].as_str())
+        }
+        return wb.String()
     }
     return base
 }
@@ -434,10 +458,9 @@ func localDecision(cfg: &Config, space: str, history: []u8) -> bool uses /env:ro
 func localDecisionWithHint(cfg: &Config, space: str, history: []u8, extraHint: str) -> bool uses /env:ro, /net:rw, /io/stderr:wo, /fs:rw {
     var scriptBuf: [4096]u8
     var promptBuf: [4096]u8
-    var hintBuf: [5120]u8
     var sysPrompt = buildAgentSystemPrompt(cfg, scriptBuf[..], promptBuf[..])
     if extraHint.len > 0 {
-        let merged = concat(sysPrompt, extraHint, hintBuf[..])
+        let merged = concat(sysPrompt, extraHint, provHintPromptBuf[..])
         if merged.len > 0 {
             sysPrompt = merged
         }

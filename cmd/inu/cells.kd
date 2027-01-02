@@ -28,11 +28,14 @@ struct Cell {
     kuda: bool,
     factotumSock: str,
     egressSock: str,
+    capPolicy: str,
 }
 
 var activeBuf: [64]u8
 
 var activeSession: str
+
+var suppressResultEmit: bool
 
 var clipped: bool
 
@@ -306,6 +309,11 @@ func buildCellsRunArgs(c: &Cell, command: []str, staged: bool, extraKuda: bool, 
         a[n + 1] = c.egressSock
         n += 2
     }
+    if c.capPolicy.len > 0 {
+        a[n] = "--cap-policy"
+        a[n + 1] = c.capPolicy
+        n += 2
+    }
     if (command.len == 0 || staged) && !tier2 {
         a[n] = "--ro"
         a[n + 1] = c.dir
@@ -472,10 +480,18 @@ func makeCell(
         kuda: cfg.kuda,
         factotumSock: cfg.factotumSock,
         egressSock: cfg.egressSock,
+        capPolicy: cfg.capPolicy,
     }
 }
 
 func result(t: &Task, space: str, rc: i32, data: []u8, report: bool) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw {
+    lastRunOutputLen = copyInto(lastRunOutputBuf[..], data)
+    if rc != 0 && lastRunFailureLen == 0 {
+        lastRunFailureLen = copyInto(lastRunFailureBuf[..], data)
+    }
+    if suppressResultEmit {
+        return rc
+    }
     if report {
         var w = json.JsonInit(receipt.len)
         json.ObjBegin(&mut w, receipt[..])
@@ -483,6 +499,12 @@ func result(t: &Task, space: str, rc: i32, data: []u8, report: bool) -> i32 uses
         field(&mut w, receipt[..], "workspace", space)
         json.Key(&mut w, receipt[..], b"exit_code")
         json.I64Val(&mut w, receipt[..], rc as i64)
+        if sessionInputTokens > 0 || sessionOutputTokens > 0 {
+            json.Key(&mut w, receipt[..], b"input_tokens")
+            json.U64Val(&mut w, receipt[..], sessionInputTokens)
+            json.Key(&mut w, receipt[..], b"output_tokens")
+            json.U64Val(&mut w, receipt[..], sessionOutputTokens)
+        }
         field(&mut w, receipt[..], "output", data.as_str())
         json.ObjEnd(&mut w, receipt[..])
         let line = json.JsonText(&w, receipt[..]) ?? b""
@@ -509,13 +531,29 @@ func result(t: &Task, space: str, rc: i32, data: []u8, report: bool) -> i32 uses
 }
 
 func runTask(cfg: &Config, t: &Task) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, /proc:exec, /rand:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    sessionInputTokens = 0
+    sessionOutputTokens = 0
+    lastRunOutputLen = 0
+    lastRunFailureLen = 0
+    let prevSuppress = suppressResultEmit
+    suppressResultEmit = cfg.suppressEmit
+    defer {
+        suppressResultEmit = prevSuppress
+    }
+    if cfg.contextFilesLen > 0 {
+        if !loadAgentContextFiles(cfg.contextFiles[0..cfg.contextFilesLen]) {
+            return 1
+        }
+    } else {
+        agentContextLen = 0
+    }
     var dirBuf: [512]u8
     let dir = privateDir(dirBuf[..])
     if dir.len == 0 {
         return failUsage("cannot create a private input directory")
     }
     defer {
-        let _ = fs.rmdir(dir)
+        rmDirRecursive(dir)
     }
     if dir.len < 16 || !safePath(dir) {
         return failUsage("use a short absolute TMPDIR")
@@ -532,23 +570,34 @@ func runTask(cfg: &Config, t: &Task) -> i32 uses /net:rw, /env:ro, /io/stdin:ro,
         concat(suffix, t.name, nameBuf[..])
     }
     activeSession = concat("", space, activeBuf[..])
-    let c = makeCell(cfg, space, dir, t.name, exeBuf[..], kudaBuf[..], reqBuf[..], envBuf[..])
+    var cwdBuf: [512]u8
+    let cwd = proc.cell_here(cwdBuf[..])
+    if cwd.len == 0 || cwd.len >= 480 || cwd == "/" {
+        return failUsage("use a project directory with a shorter path")
+    }
+    var effCfg = *cfg
+    var derivedPolBuf: [576]u8
+    if effCfg.deriveSandbox && effCfg.capPolicy.len == 0 {
+        let derivedPath = concat(dir, "/derived-policy.json", derivedPolBuf[..])
+        if !deriveSandboxPolicyForDir(cwd, derivedPath) {
+            return failUsage("failed deriving cells.policy/v1 sandbox policy (--derive-sandbox)")
+        }
+        if cellsSupportsCapPolicy() {
+            effCfg.capPolicy = derivedPath
+        }
+    }
+    let c = makeCell(&effCfg, space, dir, t.name, exeBuf[..], kudaBuf[..], reqBuf[..], envBuf[..])
     defer {
         fs.unlink(c.request)
         fs.unlink(c.adapter)
         fs.unlink(c.kudaBin)
     }
-    let external = isExternalBackend(cfg.backend)
-    if !external && !stageDriver(cfg.driver, c.adapter) {
+    let external = isExternalBackend(effCfg.backend)
+    if !external && !stageDriver(effCfg.driver, c.adapter) {
         return failUsage("cannot stage executable adapter")
     }
-    if isHostLlmBackend(cfg.backend) && !preflightBackend(cfg) {
+    if isHostLlmBackend(effCfg.backend) && !preflightBackend(&effCfg) {
         return 1
-    }
-    var cwdBuf: [512]u8
-    let cwd = proc.cell_here(cwdBuf[..])
-    if cwd.len == 0 || cwd.len >= 480 || cwd == "/" {
-        return failUsage("use a project directory with a shorter path")
     }
     if cfg.session.len == 0 {
         var a: [5]str
@@ -620,14 +669,47 @@ func runTask(cfg: &Config, t: &Task) -> i32 uses /net:rw, /env:ro, /io/stdin:ro,
             return result(t, space, rc, response[0..responseLen], cfg.report)
         }
     }
-    if cfg.backend != "--harness" {
+    if effCfg.backend != "--harness" {
         return loopTask(&active, t, &c)
     }
-    let rc = drive(&c, t.prompt.bytes())
-    if rc == 0 && text.ValidUTF8(response[0..responseLen]) {
-        if !saveMessage("final", response[0..responseLen].as_str()) {
+    var harnessIn = t.prompt.bytes()
+    if agentContextLen > 0 || agentEscHintLen > 0 {
+        var hpb = text.NewStringBuilder(agentHarnessPromptBuf[..])
+        if agentContextLen > 0 {
+            let _ = hpb.Append(agentContextBuf[0..agentContextLen].as_str())
+            let _ = hpb.Append("\n\n")
+        }
+        if agentEscHintLen > 0 {
+            let _ = hpb.Append(agentEscHintBuf[0..agentEscHintLen].as_str())
+            let _ = hpb.Append("\n\n")
+        }
+        let _ = hpb.Append(t.prompt)
+        harnessIn = hpb.Bytes()
+    }
+    var rc = drive(&c, harnessIn)
+    var hOutLen = copyInto(lastRunOutputBuf[..], response[0..responseLen])
+    if rc == 0 && active.verification.len > 0 {
+        let vCmd = ["/bin/sh", "-c", active.verification]
+        let vrc = execute(&c, vCmd[..])
+        if vrc != 0 {
+            rc = vrc
+            hOutLen = copyInto(lastRunOutputBuf[..], response[0..responseLen])
+            lastRunFailureLen = copyInto(lastRunFailureBuf[..], response[0..responseLen])
+        }
+    }
+    if rc == 0 && (active.diffScopesLen > 0 || active.maxCapDelta.len > 0) {
+        var diagBuf: [512]u8
+        let (okG, dLen) = verifyCellsWorkspaceGates(space, cwd, active.maxCapDelta, active.diffScopes[0..active.diffScopesLen], diagBuf[..])
+        if !okG {
+            rc = 1
+            hOutLen = copyInto(lastRunOutputBuf[..], diagBuf[0..dLen])
+            lastRunFailureLen = copyInto(lastRunFailureBuf[..], diagBuf[0..dLen])
+        }
+    }
+    if rc == 0 && text.ValidUTF8(lastRunOutputBuf[0..hOutLen]) {
+        if !saveMessage("final", lastRunOutputBuf[0..hOutLen].as_str()) {
             return failUsage("cannot save answer")
         }
     }
-    return result(t, space, rc, response[0..responseLen], cfg.report)
+    return result(t, space, rc, lastRunOutputBuf[0..hOutLen], effCfg.report)
 }

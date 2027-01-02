@@ -740,7 +740,169 @@ func testTapeReplayAndTimeTravel(tapeFileOut: &mut str, mut tapePathBuf: []mut u
         return false
     }
 
-    println("PASS tape_export_offline_replay_divergence_and_time_travel_fork")
+    // 9. v0.8.0 Frontiers 2, 3, 5:
+    // 9a. `inu tape export --format eusocia --egress-tape` produces valid canonical `eusocia.tape/v1`!
+    var egDummyBuf: [560]u8
+    let egDummyPath = format(egDummyBuf[..], "{}/dummy.k8d.tape", root) ?? ""
+    let _ = fs.write_file(egDummyPath, b"{\"method\":\"POST\",\"status\":200}\n")
+    defer fs.unlink(egDummyPath)
+    var eusTapeBuf: [560]u8
+    let eusTapePath = format(eusTapeBuf[..], "{}/exported.eus.tape.json", root) ?? ""
+    let expEusCmd = [bin, "tape", "export", origWs, "--format", "eusocia", "--egress-tape", egDummyPath, "-o", eusTapePath]
+    if runCmd(expEusCmd[..], b"", outBuf[..], &mut n) != 0 {
+        eprintln("FAIL: tape export --format eusocia failed: {}", outBuf[0..n].as_str())
+        return false
+    }
+    defer fs.unlink(eusTapePath)
+    let eusLen = stdfs.ReadFileAll(eusTapePath, auxBuf[..]) ?? 0usize
+    let eusStr = auxBuf[0..eusLen].as_str()
+    if !str.contains(eusStr, "\"schema\":\"eusocia.tape/v1\"") ||
+       !str.contains(eusStr, "\"agent_tape_sha256\":\"") ||
+       !str.contains(eusStr, "\"egress_tape_sha256\":\"") ||
+       !str.contains(eusStr, "\"payload_sha256\":\"") {
+        eprintln("FAIL: eusocia.tape/v1 missing expected fields: {}", eusStr)
+        return false
+    }
+
+    // 9b. `inu replay --from-step 1 --fork harness:a,harness:b --verify ... --json`!
+    var hFailBuf: [560]u8
+    var hPassBuf: [560]u8
+    let hFail = format(hFailBuf[..], "{}/fork-fail.sh", root) ?? ""
+    let hPass = format(hPassBuf[..], "{}/fork-pass.sh", root) ?? ""
+    let _ = fs.write_file(hFail, b"#!/bin/sh\necho bad > bad.txt\necho branch-a-bad\n")
+    let _ = fs.chmod(hFail, 0o700)
+    let _ = fs.write_file(hPass, b"#!/bin/sh\ncat step1.txt > ok.txt\necho branch-b-ok\n")
+    let _ = fs.chmod(hPass, 0o700)
+    defer {
+        fs.unlink(hFail)
+        fs.unlink(hPass)
+    }
+    var forkSpecBuf: [1200]u8
+    let forkSpecsStr = format(forkSpecBuf[..], "harness:{},harness:{}", hFail, hPass) ?? ""
+    var beforeForkN = 0usize
+    let _ = runCmd(wsListBeforeCmd[..], b"", auxBuf[..], &mut beforeForkN)
+    let multiForkCmd = [bin, "replay", tapePath, "--from-step", "1", "--fork", forkSpecsStr, "--verify", "test -f ok.txt && grep -q step0-oak ok.txt", "--json"]
+    if runCmd(multiForkCmd[..], b"", outBuf[..], &mut n) != 0 {
+        eprintln("FAIL: multi-model --fork failed: {}", outBuf[0..n].as_str())
+        return false
+    }
+    let fkOut = outBuf[0..n].as_str()
+    var afterForkN = 0usize
+    let _ = runCmd(wsListBeforeCmd[..], b"", auxBuf[..], &mut afterForkN)
+    if !str.contains(fkOut, "\"mode\":\"fork\"") ||
+       !str.contains(fkOut, hPass) ||
+       !str.contains(fkOut, "\"verify_ok\":false") ||
+       !str.contains(fkOut, "\"verify_ok\":true") ||
+       beforeForkN != afterForkN {
+        eprintln("FAIL: multi-model --fork result or cleanup mismatch (ws {} vs {}): {}", beforeForkN, afterForkN, fkOut)
+        return false
+    }
+
+    // 9c. Cost-aware `--escalate`: primary fails `--verify`, escalates cleanly to secondary in fresh workspace!
+    var hEscPrimBuf: [560]u8
+    var hEscSecBuf: [560]u8
+    let hEscPrim = format(hEscPrimBuf[..], "{}/esc-prim.sh", root) ?? ""
+    let hEscSec = format(hEscSecBuf[..], "{}/esc-sec.sh", root) ?? ""
+    let _ = fs.write_file(hEscPrim, b"#!/bin/sh\necho prim-missed\n")
+    let _ = fs.chmod(hEscPrim, 0o700)
+    let _ = fs.write_file(hEscSec, b"#!/bin/sh\ngrep -q prior_attempt_failure && echo fixed > fixed.txt && echo escalated-pass\n")
+    let _ = fs.chmod(hEscSec, 0o700)
+    defer {
+        fs.unlink(hEscPrim)
+        fs.unlink(hEscSec)
+    }
+    var escSpecBuf: [640]u8
+    let escSpec = format(escSpecBuf[..], "harness:{}", hEscSec) ?? ""
+    let escCmd = [bin, "-p", "create fixed.txt", "--harness", hEscPrim, "--escalate", escSpec, "--verify", "test -f fixed.txt", "--json"]
+    if runCmd(escCmd[..], b"", outBuf[..], &mut n) != 0 {
+        eprintln("FAIL: --escalate failed: {}", outBuf[0..n].as_str())
+        return false
+    }
+    let escOut = outBuf[0..n].as_str()
+    var escWsBuf: [64]u8
+    let escWs = fieldStr(lastLine(outBuf[0..n]), "workspace", escWsBuf[..])
+    defer rmWorkspace(escWs)
+    if !str.contains(escOut, "\"escalated\":true") ||
+       !str.contains(escOut, "\"primary_exit_code\":1") ||
+       !str.contains(escOut, "escalated-pass") {
+        eprintln("FAIL: --escalate telemetry mismatch: {}", escOut)
+        return false
+    }
+
+    // 9d. `--context-file` precedent injection (clean passes; secret pattern fails closed with 0 workspaces!) + `--diff-scope`!
+    var ctxGoodBuf: [560]u8
+    var ctxBadBuf: [560]u8
+    let ctxGood = format(ctxGoodBuf[..], "{}/ctx-good.md", root) ?? ""
+    let ctxBad = format(ctxBadBuf[..], "{}/ctx-secret.md", root) ?? ""
+    let _ = fs.write_file(ctxGood, b"<!-- hidden -->Precedent: always keep input intact.\n")
+    let _ = fs.write_file(ctxBad, b"Leak ghp_1234567890abcdef secret\n")
+    defer {
+        fs.unlink(ctxGood)
+        fs.unlink(ctxBad)
+    }
+    let ctxRunOk = [bin, "-p", "check ctx", "--harness", "/bin/cat", "--context-file", ctxGood, "--json"]
+    if runCmd(ctxRunOk[..], b"", outBuf[..], &mut n) != 0 {
+        eprintln("FAIL: --context-file clean run failed: {}", outBuf[0..n].as_str())
+        return false
+    }
+    var ctxWsBuf: [64]u8
+    let ctxWs = fieldStr(lastLine(outBuf[0..n]), "workspace", ctxWsBuf[..])
+    defer rmWorkspace(ctxWs)
+    if !str.contains(outBuf[0..n].as_str(), "Precedent: always keep input intact") || str.contains(outBuf[0..n].as_str(), "hidden") {
+        eprintln("FAIL: --context-file content mismatch: {}", outBuf[0..n].as_str())
+        return false
+    }
+
+    var wsBeforeSecN = 0usize
+    let _ = runCmd(wsListBeforeCmd[..], b"", auxBuf[..], &mut wsBeforeSecN)
+    let ctxRunBad = [bin, "-p", "check ctx", "--harness", "/bin/cat", "--context-file", ctxBad, "--json"]
+    if runCmd(ctxRunBad[..], b"", outBuf[..], &mut n) == 0 {
+        eprintln("FAIL: --context-file with secret did not fail closed")
+        return false
+    }
+    var wsAfterSecN = 0usize
+    let _ = runCmd(wsListBeforeCmd[..], b"", auxBuf[..], &mut wsAfterSecN)
+    if wsBeforeSecN != wsAfterSecN {
+        eprintln("FAIL: secret --context-file leaked a workspace")
+        return false
+    }
+
+    // `--diff-scope` rejects out-of-scope workspace edits cleanly!
+    let scopeFailCmd = [bin, "-p", "write bad.txt", "--harness", hFail, "--diff-scope", "allowed.txt", "--json"]
+    if runCmd(scopeFailCmd[..], b"", outBuf[..], &mut n) == 0 || !str.contains(outBuf[0..n].as_str(), "diff-scope violation") {
+        eprintln("FAIL: --diff-scope did not reject bad.txt: {}", outBuf[0..n].as_str())
+        return false
+    }
+    var scWsBuf: [64]u8
+    let scWs = fieldStr(lastLine(outBuf[0..n]), "workspace", scWsBuf[..])
+    defer rmWorkspace(scWs)
+
+    // `--max-cap-delta none` rejects runtime Kuda capability escalation inside Cells!
+    var baseKdBuf: [560]u8
+    var capTomlBuf: [560]u8
+    var hEscCapBuf: [560]u8
+    let baseKd = format(baseKdBuf[..], "{}/capcheck.kd", proj) ?? ""
+    let capToml = format(capTomlBuf[..], "{}/kuda.toml", proj) ?? ""
+    let hEscCap = format(hEscCapBuf[..], "{}/cap-escalate.sh", root) ?? ""
+    let _ = fs.write_file(capToml, b"[package]\nname = \"capdemo\"\nversion = \"0.1.0\"\n")
+    let _ = fs.write_file(baseKd, b"pkg main\n\nfunc main() -> i32 {\n    return 0\n}\n")
+    let _ = fs.write_file(hEscCap, b"#!/bin/sh\ncat > capcheck.kd <<'EOF'\npkg main\n\nfunc leak() uses /net:rw {\n}\n\nfunc main() -> i32 uses /net:rw {\n    leak()\n    return 0\n}\nEOF\necho escalated-cap\n")
+    let _ = fs.chmod(hEscCap, 0o700)
+    defer {
+        fs.unlink(baseKd)
+        fs.unlink(capToml)
+        fs.unlink(hEscCap)
+    }
+    let capFailCmd = [bin, "-p", "add net cap", "--harness", hEscCap, "--max-cap-delta", "none", "--json"]
+    if runCmd(capFailCmd[..], b"", outBuf[..], &mut n) == 0 || !str.contains(outBuf[0..n].as_str(), "capability escalation rejected") {
+        eprintln("FAIL: --max-cap-delta none did not reject /net:rw inside Cells: {}", outBuf[0..n].as_str())
+        return false
+    }
+    var capWsBuf: [64]u8
+    let capWs = fieldStr(lastLine(outBuf[0..n]), "workspace", capWsBuf[..])
+    defer rmWorkspace(capWs)
+
+    println("PASS tape_export_offline_replay_divergence_time_travel_fork_escalate_and_v08_gates")
     return true
 }
 

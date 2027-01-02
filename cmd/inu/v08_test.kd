@@ -1,0 +1,257 @@
+pkg main
+
+import (
+    std.text
+)
+
+test "globMatch and diff-scope validation support *, **, ? and reject traversal" {
+    assert(validDiffScopeGlob("cmd/inu/*.kd"))
+    assert(validDiffScopeGlob("src/**/*.kd"))
+    assert(validDiffScopeGlob("budget.kd"))
+    assert(!validDiffScopeGlob(""))
+    assert(!validDiffScopeGlob("/etc/passwd"))
+    assert(!validDiffScopeGlob("../escape.kd"))
+    assert(!validDiffScopeGlob("src/../a.kd"))
+
+    assert(globMatch("budget.kd", "budget.kd"))
+    assert(!globMatch("budget.kd", "budget_test.kd"))
+    assert(globMatch("cmd/inu/*.kd", "cmd/inu/proof.kd"))
+    assert(!globMatch("cmd/inu/*.kd", "cmd/inu/sub/proof.kd"))
+    assert(globMatch("cmd/**/*.kd", "cmd/proof.kd"))
+    assert(globMatch("cmd/**/*.kd", "cmd/inu/proof.kd"))
+    assert(globMatch("cmd/**/*.kd", "cmd/a/b/c.kd"))
+    assert(globMatch("src/?.kd", "src/a.kd"))
+    assert(!globMatch("src/?.kd", "src/ab.kd"))
+    assert(!globMatch("src/?.kd", "src//.kd"))
+
+    let scopes = ["cmd/inu/*.kd", "README.md"]
+    assert(matchesAnyDiffScope("cmd/inu/proof.kd", scopes[..]))
+    assert(matchesAnyDiffScope("README.md", scopes[..]))
+    assert(!matchesAnyDiffScope("tests/foo_test.kd", scopes[..]))
+}
+
+test "parseExplainCapsJson and computeCapDelta enforce none, allow-ro, and any policies" {
+    let baseJson = b"{\"package\":\"demo\",\"capabilities\":[{\"function\":\"read\",\"uses\":[\"/fs:ro\"]}]}"
+    let roAddJson = b"{\"package\":\"demo\",\"capabilities\":[{\"function\":\"read\",\"uses\":[\"/fs:ro\",\"/clock:ro\"]}]}"
+    let netAddJson = b"{\"package\":\"demo\",\"capabilities\":[{\"function\":\"exfil\",\"uses\":[\"/fs:ro\",\"/net:rw\"]}]}"
+    let netRoJson = b"{\"package\":\"demo\",\"capabilities\":[{\"function\":\"peek\",\"uses\":[\"/fs:ro\",\"/net:ro\"]}]}"
+
+    var base = CapSet.{  }
+    var roAdd = CapSet.{  }
+    var netAdd = CapSet.{  }
+    var netRo = CapSet.{  }
+    assert(parseExplainCapsJson(baseJson, &mut base))
+    assert(parseExplainCapsJson(roAddJson, &mut roAdd))
+    assert(parseExplainCapsJson(netAddJson, &mut netAdd))
+    assert(parseExplainCapsJson(netRoJson, &mut netRo))
+    assert(base.count == 1 && capSetContains(&base, "/fs:ro"))
+    assert(roAdd.count == 2 && capSetContains(&roAdd, "/clock:ro"))
+
+    var added = CapSet.{  }
+    var removed = CapSet.{  }
+    // Identical caps pass "none".
+    assert(computeCapDelta(&base, &base, "none", &mut added, &mut removed))
+    assert(added.count == 0 && removed.count == 0)
+
+    // Adding /clock:ro fails "none" but passes "allow-ro".
+    assert(!computeCapDelta(&base, &roAdd, "none", &mut added, &mut removed))
+    assert(added.count == 1 && capSetContains(&added, "/clock:ro"))
+    assert(computeCapDelta(&base, &roAdd, "allow-ro", &mut added, &mut removed))
+
+    // Adding /net:rw or /net:ro fails BOTH "none" and "allow-ro", passes "any".
+    assert(!computeCapDelta(&base, &netAdd, "allow-ro", &mut added, &mut removed))
+    assert(!computeCapDelta(&base, &netRo, "allow-ro", &mut added, &mut removed))
+    assert(computeCapDelta(&base, &netAdd, "any", &mut added, &mut removed))
+    assert(capSetContains(&added, "/net:rw"))
+}
+
+test "parseKudaVerifyJson, parseKudaFactsZeroAlloc, and deriveCellsPolicyJsonFromCaps" {
+    let verOk = b"{\"ok\":true,\"verify_blocks\":[{\"status\":\"PROVED\",\"proved\":3},{\"status\":\"PROVED\",\"proved\":2}]}"
+    var ok = false
+    var tot = 0u64
+    var pr = 0u64
+    var inv = 0u64
+    assert(parseKudaVerifyJson(verOk, &mut ok, &mut tot, &mut pr, &mut inv))
+    assert(ok && tot == 2 && pr == 2 && inv == 5)
+
+    let verFail = b"{\"ok\":false,\"verify_blocks\":[{\"status\":\"PROVED\",\"proved\":1},{\"status\":\"UNPROVEN\",\"proved\":0}]}"
+    assert(parseKudaVerifyJson(verFail, &mut ok, &mut tot, &mut pr, &mut inv))
+    assert(!ok && tot == 2 && pr == 1 && inv == 1)
+
+    let factsZero = b"{\"format\":\"kuda-facts-1\",\"functions\":[{\"name\":\"a\",\"allocates\":false},{\"name\":\"b\",\"allocates\":false}]}"
+    let factsAlloc = b"{\"format\":\"kuda-facts-1\",\"functions\":[{\"name\":\"a\",\"allocates\":false},{\"name\":\"b\",\"allocates\":true}]}"
+    var allocs = 99u64
+    assert(parseKudaFactsZeroAlloc(factsZero, &mut allocs) && allocs == 0)
+    assert(parseKudaFactsZeroAlloc(factsAlloc, &mut allocs) && allocs == 1)
+
+    var roCaps = CapSet.{  }
+    capSetAdd(&mut roCaps, "/fs:ro")
+    capSetAdd(&mut roCaps, "/clock:ro")
+    var polBuf: [4096]u8
+    let pol1 = deriveCellsPolicyJsonFromCaps(&roCaps, polBuf[..]).as_str()
+    assert(str.contains(pol1, "\"schema\":\"cells.policy/v1\""))
+    assert(str.contains(pol1, "\"allow_net\":false"))
+    assert(str.contains(pol1, "\"allow_write\":false"))
+    assert(str.contains(pol1, "\"allow_exec\":false"))
+    assert(str.contains(pol1, "\"allow_env\":false"))
+    assert(str.contains(pol1, "\"policy_sha256\":\""))
+
+    capSetAdd(&mut roCaps, "/net:rw")
+    capSetAdd(&mut roCaps, "/fs:rw")
+    let pol2 = deriveCellsPolicyJsonFromCaps(&roCaps, polBuf[..]).as_str()
+    assert(str.contains(pol2, "\"allow_net\":true"))
+    assert(str.contains(pol2, "\"allow_write\":true"))
+}
+
+test "proof receipt round-trip, commit trailers, trailer stripping, and PR evidence table" {
+    var r = ProofReceipt.{
+        valid: true,
+        ok: true,
+        capDeltaOk: true,
+        verifyRequired: true,
+        verifyRan: true,
+        verifyOk: true,
+        verifyBlocksTotal: 2,
+        provedBlocks: 2,
+        provedInvariants: 7,
+        zeroAllocRequired: true,
+        zeroAllocOk: true,
+        allocatingFns: 0,
+        diffScopeOk: true,
+        costMicros: 420,
+    }
+    r.baseRefLen = copyInto(r.baseRef[..], b"HEAD")
+    r.maxCapDeltaLen = copyInto(r.maxCapDelta[..], b"none")
+    r.egressTapeShaLen = copyInto(r.egressTapeSha[..], b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let ch = ["budget.kd"]
+    var empty: [0]str
+    var jsonBuf: [8192]u8
+    let raw = formatProofReceiptJson(&mut r, ch[..], empty[..], jsonBuf[..])
+    assert(raw.len > 0 && str.contains(raw.as_str(), "\"schema\":\"inu.proof/v1\""))
+    assert(str.contains(raw.as_str(), "\"proof_digest\":\"sha256:"))
+
+    var parsed = ProofReceipt.{  }
+    assert(parseProofReceiptJson(raw, &mut parsed))
+    assert(parsed.ok && parsed.provedBlocks == 2 && parsed.verifyBlocksTotal == 2 && parsed.provedInvariants == 7)
+    assert(parsed.egressTapeSha[0..64].as_str() == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+
+    // Tamper detection: mutating any field or appending trailing fields MUST fail proof_digest verification!
+    var tamp1: [8192]u8
+    let t1Len = copyInto(tamp1[..], raw)
+    var mutIdx = 0usize
+    for k in 0..t1Len {
+        if k + 15 < t1Len && tamp1[k..k + 16].as_str() == "\"proved_blocks\":" {
+            mutIdx = k + 16
+            break
+        }
+    }
+    assert(mutIdx > 0 && tamp1[mutIdx] == 50u8)
+    tamp1[mutIdx] = 57u8 // '2' -> '9'
+    var badParsed = ProofReceipt.{  }
+    assert(!parseProofReceiptJson(tamp1[0..t1Len], &mut badParsed))
+
+    var tamp2: [8192]u8
+    var tb2 = text.NewStringBuilder(tamp2[..])
+    let _ = tb2.Append(raw[0..raw.len - 1].as_str())
+    let _ = tb2.Append(",\"ok\":true}")
+    assert(!parseProofReceiptJson(tb2.Bytes(), &mut badParsed))
+
+    var trBuf: [1024]u8
+    let tr = formatProofCommitTrailers(&parsed, trBuf[..])
+    assert(str.contains(tr, "Inu-Proof-Digest: sha256:"))
+    assert(str.contains(tr, "Inu-Verify-Blocks: 2/2"))
+    assert(str.contains(tr, "Inu-Cap-Delta: none"))
+    assert(str.contains(tr, "Inu-Egress-Tape: sha256:aaaa"))
+
+    var strippedBuf: [1024]u8
+    var combinedBuf: [2048]u8
+    var cb = text.NewStringBuilder(combinedBuf[..])
+    let _ = cb.Append("feat(budget): fix math\n\n")
+    let _ = cb.Append(tr)
+    let stripped = stripInuTrailers(cb.String(), strippedBuf[..])
+    assert(stripped == "feat(budget): fix math")
+
+    var evBuf: [4096]u8
+    let ev = formatProofEvidenceTable(&parsed, evBuf[..])
+    assert(str.contains(ev, "### Proof & Capability Summary"))
+    assert(str.contains(ev, "2/2 PROVED (7 invariants)"))
+    assert(str.contains(ev, "sha256:aaaa"))
+}
+
+test "parseForkSpecList, cap-policy forwarding, and secret-blocking context-file loader" {
+    var specs: [8]ForkSpec
+    let (ok, n) = parseForkSpecList("cursor:muse-ember-1.1-high,openrouter:anthropic/claude-sonnet-5.6,bedrock:us.anthropic.claude-sonnet-5-6,codex,claude,local:openai/gpt-6.3-astra,harness:/bin/cat", specs[..])
+    assert(ok && n == 7)
+    assert(specs[0].backend[0..specs[0].backendLen].as_str() == "--cursor")
+    assert(specs[0].driver[0..specs[0].driverLen].as_str() == "muse-ember-1.1-high")
+    assert(specs[1].backend[0..specs[1].backendLen].as_str() == "--openrouter")
+    assert(specs[3].backend[0..specs[3].backendLen].as_str() == "--codex" && specs[3].driverLen == 0)
+    assert(specs[5].backend[0..specs[5].backendLen].as_str() == "--local")
+    assert(specs[6].backend[0..specs[6].backendLen].as_str() == "--harness" && specs[6].driver[0..specs[6].driverLen].as_str() == "/bin/cat")
+
+    // Reject invalid specs fail-closed.
+    let (bad1, _) = parseForkSpecList("local", specs[..])
+    let (bad2, _) = parseForkSpecList("harness:relative/path", specs[..])
+    let (bad3, _) = parseForkSpecList("unknown:foo", specs[..])
+    let (bad4, _) = parseForkSpecList("cursor,", specs[..])
+    assert(!bad1 && !bad2 && !bad3 && !bad4)
+
+    // buildCellsRunArgs forwards --cap-policy and swarm forwards proof/sandbox flags.
+    var outArgs: [64]str
+    let cmd = ["/bin/true"]
+    let c = Cell.{ name: "inu123456789012oak", timeout: "60000", agent: "INU_AGENT=oak", tier: "1", capPolicy: "/tmp/pol.json" }
+    let an = buildCellsRunArgs(&c, cmd[..], false, false, outArgs[..])
+    assert(argPair(outArgs[0..an], "--cap-policy", "/tmp/pol.json"))
+
+    var recBuf: [4096]u8
+    var sb = text.NewStringBuilder(recBuf[..])
+    var cfg = Config.{
+        backend: "--cursor",
+        driver: "muse-ember-1.1-high",
+        timeout: "60000",
+        workerTimeout: "0",
+        tier: "1",
+        capPolicy: "/tmp/pol.json",
+        maxCapDelta: "none",
+        diffScopesLen: 1,
+    }
+    cfg.diffScopes[0] = "cmd/inu/*.kd"
+    let t = Task.{ name: "oak", prompt: "verify" }
+    assert(step(&mut sb, &cfg, "/usr/local/bin/inu", &t))
+    let recStr = sb.String()
+    assert(str.contains(recStr, "\"--cap-policy\", \"/tmp/pol.json\""))
+    assert(str.contains(recStr, "\"--max-cap-delta\", \"none\""))
+    assert(str.contains(recStr, "\"--diff-scope\", \"cmd/inu/*.kd\""))
+
+    // Context-file loader strips HTML comments, rejects secrets and symlinks; validCapPolicyFile rejects symlinks.
+    var dBuf: [512]u8
+    let dir = privateDir(dBuf[..])
+    assert(dir.len > 0)
+    defer rmDirRecursive(dir)
+    var pOkBuf: [576]u8
+    var pSecBuf: [576]u8
+    var pPolBuf: [576]u8
+    var pLinkBuf: [576]u8
+    let pOk = concat(dir, "/good.md", pOkBuf[..])
+    let pSec = concat(dir, "/secret.md", pSecBuf[..])
+    let pPol = concat(dir, "/policy.json", pPolBuf[..])
+    let pLink = concat(dir, "/link.json", pLinkBuf[..])
+    assert((fs.write_file(pOk, b"<!-- hidden -->Verified precedent: check bounds.") ?? 0usize) > 0)
+    assert((fs.write_file(pSec, b"Do not leak ghp_1234567890abcdef token") ?? 0usize) > 0)
+    assert((fs.write_file(pPol, b"{\"schema\":\"cells.policy/v1\",\"allow_net\":false}") ?? 0usize) > 0)
+    assert(fs.symlink(pPol, pLink).err == 0)
+
+    assert(validCapPolicyFile(pPol))
+    assert(!validCapPolicyFile(pLink))
+
+    let okFiles = [pOk]
+    assert(loadAgentContextFiles(okFiles[..]))
+    assert(str.contains(agentContextBuf[0..agentContextLen].as_str(), "Verified precedent"))
+    assert(!str.contains(agentContextBuf[0..agentContextLen].as_str(), "hidden"))
+
+    let secFiles = [pSec]
+    assert(!loadAgentContextFiles(secFiles[..]))
+    let linkFiles = [pLink]
+    assert(!loadAgentContextFiles(linkFiles[..]))
+    agentContextLen = 0
+}

@@ -172,6 +172,19 @@ func loopTask(cfg: &Config, t: &Task, c: &Cell) -> i32 uses /net:rw, /env:ro, /i
         }
         let verifying = count == 0 && cfg.verification.len > 0
         if count == 0 && !verifying {
+            if cfg.diffScopesLen > 0 || cfg.maxCapDelta.len > 0 {
+                var bdBuf: [512]u8
+                var baseD = readCellsMetaBase(c.name, bdBuf[..])
+                if baseD.len == 0 {
+                    baseD = proc.cell_here(bdBuf[..])
+                }
+                var diagBuf: [512]u8
+                let (okG, dLen) = verifyCellsWorkspaceGates(c.name, baseD, cfg.maxCapDelta, cfg.diffScopes[0..cfg.diffScopesLen], diagBuf[..])
+                if !okG {
+                    lastRunFailureLen = copyInto(lastRunFailureBuf[..], diagBuf[0..dLen])
+                    return result(t, c.name, 1, diagBuf[0..dLen], cfg.report)
+                }
+            }
             let decision = coordinate(cfg, t, c, "final", args[0], 0)
             if decision < 0 {
                 return result(t, c.name, 125, b"inu: coordinator failed on proposed answer", cfg.report)
@@ -263,6 +276,19 @@ func loopTask(cfg: &Config, t: &Task, c: &Cell) -> i32 uses /net:rw, /env:ro, /i
             return result(t, c.name, 125, b"inu: coordinator failed after tool", cfg.report)
         }
         if verifying && status == 0 {
+            if cfg.diffScopesLen > 0 || cfg.maxCapDelta.len > 0 {
+                var bdBuf: [512]u8
+                var baseD = readCellsMetaBase(c.name, bdBuf[..])
+                if baseD.len == 0 {
+                    baseD = proc.cell_here(bdBuf[..])
+                }
+                var diagBuf: [512]u8
+                let (okG, dLen) = verifyCellsWorkspaceGates(c.name, baseD, cfg.maxCapDelta, cfg.diffScopes[0..cfg.diffScopesLen], diagBuf[..])
+                if !okG {
+                    lastRunFailureLen = copyInto(lastRunFailureBuf[..], diagBuf[0..dLen])
+                    return result(t, c.name, 1, diagBuf[0..dLen], cfg.report)
+                }
+            }
             let decision = coordinate(cfg, t, c, "final", answer, 0)
             if decision < 0 {
                 return result(t, c.name, 125, b"inu: coordinator failed on proposed answer", cfg.report)
@@ -274,6 +300,9 @@ func loopTask(cfg: &Config, t: &Task, c: &Cell) -> i32 uses /net:rw, /env:ro, /i
                 return failUsage("cannot save final answer")
             }
             return result(t, c.name, 0, answer.bytes(), cfg.report)
+        }
+        if verifying && status != 0 {
+            lastRunFailureLen = copyInto(lastRunFailureBuf[..], response[0..responseLen])
         }
         if verifying && !saveMessage("user", "Verification failed. Fix the issue before finishing.") {
             return 125

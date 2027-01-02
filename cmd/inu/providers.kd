@@ -38,7 +38,7 @@ var provSigCanonBuf: [8192]u8
 var provSigPathBuf: [2048]u8
 var provSigEncBuf: [1024]u8
 var provTextConcatBuf: [131072]u8
-var provHintPromptBuf: [5120]u8
+var provHintPromptBuf: [32768]u8
 var rmDirStack: [64][640]u8
 var rmDirLens: [64]usize
 var rmOrderStack: [64][640]u8
@@ -1998,6 +1998,8 @@ func hostLlmDecisionWithHint(cfg: &Config, space: str, history: []u8, extraHint:
     }
     var stats = OneshotStats.{  }
     let raw = generateOneshot(&mcfg, sysPrompt, history.as_str(), oneshotReplyBuf[..], &mut stats)
+    sessionInputTokens += stats.inputTokens
+    sessionOutputTokens += stats.outputTokens
     if raw.len == 0 {
         return false
     }

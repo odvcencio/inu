@@ -102,6 +102,20 @@ func step(b: &mut text.StringBuilder, cfg: &Config, exe: str, t: &Task) -> bool 
     if cfg.egressGateway.len > 0 && (!b.Append("\", \"--egress-gateway\", \"") || !b.Append(cfg.egressGateway)) {
         return false
     }
+    if cfg.capPolicy.len > 0 && (!b.Append("\", \"--cap-policy\", \"") || !b.Append(cfg.capPolicy)) {
+        return false
+    }
+    if cfg.deriveSandbox && !b.Append("\", \"--derive-sandbox") {
+        return false
+    }
+    if cfg.maxCapDelta.len > 0 && (!b.Append("\", \"--max-cap-delta\", \"") || !b.Append(cfg.maxCapDelta)) {
+        return false
+    }
+    for si in 0..cfg.diffScopesLen {
+        if !b.Append("\", \"--diff-scope\", \"") || !b.Append(cfg.diffScopes[si]) {
+            return false
+        }
+    }
     if !b.Append("\", \"--timeout-ms\", \"") || !b.Append(cfg.timeout) {
         return false
     }

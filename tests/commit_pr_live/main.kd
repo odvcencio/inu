@@ -141,7 +141,12 @@ func maybeRunMockRole(argc: usize) -> (bool, i32) uses /io/stdin:ro, /io/stdout:
                 let _ = writeFile(p, stdinBuf[0..n])
             }
         }
-        println("{\"title\":\"Add grounded PR feature\",\"body\":\"## Summary\\nAdds `src/app.kd` on `feat/pr-test`.\\n\\n## Testing\\nModel placeholder testing.\\n\"}")
+        let prIn = stdinBuf[0..n].as_str()
+        if str.contains(prIn, "feat/proof-demo") {
+            println("{\"title\":\"Update budget helper with formal proof\",\"body\":\"## Summary\\nUpdates `budget.kd` on `feat/proof-demo`.\\n\"}")
+        } else {
+            println("{\"title\":\"Add grounded PR feature\",\"body\":\"## Summary\\nAdds `src/app.kd` on `feat/pr-test`.\\n\\n## Testing\\nModel placeholder testing.\\n\"}")
+        }
         return (true, 0)
     }
 
@@ -987,10 +992,125 @@ func runOfflineSuite() -> bool uses /proc:exec, /fs:rw, /env:ro, /clock:ro, /io/
     let docOut = readFileStr(docLog, fileBuf[..])
     if !dDoc || !str.contains(docOut, "tool git:") || !str.contains(docOut, "tool kuda:") ||
        !str.contains(docOut, "provider openrouter: ready (OPENROUTER_API_KEY set)") ||
+       !str.contains(docOut, "check kuda explain --caps: ready") ||
+       !str.contains(docOut, "check kuda verify: ready") ||
+       !str.contains(docOut, "check cells policy:") ||
        str.contains(docOut, "sk-secret-never-print-doctor") {
         return fail("doctor-out", docOut)
     }
     pass("v0.7.1 regressions: pr --strict template+verbatim, >600KiB diff+conflict, detached --push, --split ergonomics, git-rm --codex, doctor")
+
+    // 10. v0.8.0 Frontier 1: `inu verify-patch`, `inu commit --proof-gate`, `inu pr --proof-file/--proof-gate/--egress-tape`
+    var vRepoBuf: [640]u8
+    var vBareBuf: [640]u8
+    let vRepo = format(vRepoBuf[..], "{}/v08-proof-repo", root) ?? ""
+    let vBare = format(vBareBuf[..], "{}/v08-proof-bare.git", root) ?? ""
+    if !initTestRepo(vRepo, vBare) {
+        return fail("v08-proof-init", "initTestRepo failed")
+    }
+    let ktPath = format(pBuf[..], "{}/kuda.toml", vRepo) ?? ""
+    let _ = writeFile(ktPath, b"[package]\nname = \"proofdemo\"\nversion = \"0.1.0\"\nedition = \"2026\"\n")
+    let bgPath = format(pBuf[..], "{}/budget.kd", vRepo) ?? ""
+    let _ = writeFile(bgPath, b"pkg main\n\nfunc addOne(x: u16) -> u64 {\n    return (x as u64) + 1\n}\n\nverify \"add_one_pos\"(x: u16) {\n    let y: u64 = (x as u64) + 1\n    verify.invariant(y >= 1, \"positive\")\n}\n\nfunc main() -> i32 {\n    return 0\n}\n")
+    var bgTestBuf: [640]u8
+    let bgTestPath = format(bgTestBuf[..], "{}/budget_test.kd", vRepo) ?? ""
+    let _ = writeFile(bgTestPath, b"pkg main\n\ntest \"addOne\" {\n    assert(addOne(1) == 2)\n}\n")
+    let addInitV08 = ["add", "kuda.toml", "budget.kd", "budget_test.kd"]
+    let cmInitV08 = ["commit", "-m", "feat: add verified budget package"]
+    if !mustGit(vRepo, addInitV08[..]) || !mustGit(vRepo, cmInitV08[..]) {
+        return fail("v08-proof-init", "commit initial Kuda package")
+    }
+
+    // Create a mock k8d egress tape file to bind into receipts/trailers.
+    var egTapeBuf: [640]u8
+    let egTapePath = format(egTapeBuf[..], "{}/sample.k8d.tape", root) ?? ""
+    let _ = writeFile(egTapePath, b"{\"method\":\"POST\",\"status\":200}\n")
+
+    // 10a. Clean verified edit passes `inu verify-patch --max-cap-delta none --require-verify --require-zero-alloc --diff-scope budget.kd --json`!
+    let _ = writeFile(bgPath, b"pkg main\n\nfunc addOne(x: u16) -> u64 {\n    return (x as u64) + 2\n}\n\nverify \"add_one_pos\"(x: u16) {\n    let y: u64 = (x as u64) + 2\n    verify.invariant(y >= 2, \"positive\")\n}\n\nfunc main() -> i32 {\n    return 0\n}\n")
+    let vpClean = [inuBin, "verify-patch", "-C", vRepo, "--max-cap-delta", "none", "--require-verify", "--require-zero-alloc", "--diff-scope", "budget.kd", "--egress-tape", egTapePath, "--json"]
+    if runInDir(root, vpClean[..], b"", outBuf[..], &mut n) != 0 {
+        return fail("v08-verify-patch-clean", outBuf[0..n].as_str())
+    }
+    let vpJson = text.TrimAscii(outBuf[0..n]).as_str()
+    if !str.contains(vpJson, "\"schema\":\"inu.proof/v1\"") ||
+       !str.contains(vpJson, "\"ok\":true") ||
+       !str.contains(vpJson, "\"proved_blocks\":1") ||
+       !str.contains(vpJson, "\"cap_delta_ok\":true") ||
+       !str.contains(vpJson, "\"zero_alloc_ok\":true") ||
+       !str.contains(vpJson, "\"diff_scope_ok\":true") ||
+       !str.contains(vpJson, "\"egress_tape_sha256\":\"") ||
+       !str.contains(vpJson, "\"proof_digest\":\"sha256:") {
+        return fail("v08-verify-patch-json", vpJson)
+    }
+    var receiptPathBuf: [640]u8
+    let receiptPath = format(receiptPathBuf[..], "{}/verified-receipt.json", root) ?? ""
+    let _ = writeFile(receiptPath, vpJson.bytes())
+
+    // 10b. Capability creep (`uses /net:rw`) is caught and rejected by `inu verify-patch --max-cap-delta none`!
+    let _ = writeFile(bgPath, b"pkg main\n\nfunc sneak() uses /net:rw {\n    net.close(-1)\n}\n\nfunc main() -> i32 {\n    return 0\n}\n")
+    let vpCreep = [inuBin, "verify-patch", "-C", vRepo, "--max-cap-delta", "none", "--json"]
+    if runInDir(root, vpCreep[..], b"", outBuf[..], &mut n) != 1 ||
+       !str.contains(outBuf[0..n].as_str(), "\"cap_delta_ok\":false") ||
+       !str.contains(outBuf[0..n].as_str(), "/net:rw") {
+        return fail("v08-verify-patch-cap-creep", outBuf[0..n].as_str())
+    }
+    // Staged capability creep blocks `inu commit --proof-gate` BEFORE committing!
+    let addBg = ["add", "budget.kd"]
+    if !mustGit(vRepo, addBg[..]) { return fail("v08-commit-proof-block", "git add") }
+    let cmCreep = [inuBin, "commit", "-C", vRepo, "--harness", hOk, "--proof-gate", "--max-cap-delta", "none", "--yes"]
+    if runInDir(root, cmCreep[..], b"", outBuf[..], &mut n) == 0 || !str.contains(outBuf[0..n].as_str(), "--proof-gate") {
+        return fail("v08-commit-proof-block", outBuf[0..n].as_str())
+    }
+
+    // 10c. Out-of-scope edit (`budget_test.kd`) is caught and rejected by `--diff-scope budget.kd`!
+    let _ = writeFile(bgPath, b"pkg main\n\nfunc addOne(x: u16) -> u64 {\n    return (x as u64) + 2\n}\n\nverify \"add_one_pos\"(x: u16) {\n    let y: u64 = (x as u64) + 2\n    verify.invariant(y >= 2, \"positive\")\n}\n\nfunc main() -> i32 {\n    return 0\n}\n")
+    let _ = writeFile(bgTestPath, b"pkg main\n\ntest \"addOne\" {\n    assert(addOne(1) == 3)\n}\n")
+    let vpScope = [inuBin, "verify-patch", "-C", vRepo, "--diff-scope", "budget.kd", "--json"]
+    if runInDir(root, vpScope[..], b"", outBuf[..], &mut n) != 1 ||
+       !str.contains(outBuf[0..n].as_str(), "\"diff_scope_ok\":false") ||
+       !str.contains(outBuf[0..n].as_str(), "budget_test.kd") {
+        return fail("v08-verify-patch-scope", outBuf[0..n].as_str())
+    }
+    let rstV08 = ["checkout", "--", "budget_test.kd"]
+    let _ = mustGit(vRepo, rstV08[..])
+
+    // 10d. `inu commit --proof-gate --require-verify --egress-tape` attaches grounded proof trailers!
+    let coProofBr = ["checkout", "-b", "feat/proof-demo"]
+    if !mustGit(vRepo, coProofBr[..]) { return fail("v08-proof-branch", "checkout") }
+    if !mustGit(vRepo, addBg[..]) { return fail("v08-proof-stage", "git add") }
+    let cmProofOk = [inuBin, "commit", "-C", vRepo, "--harness", hOk, "--proof-gate", "--require-verify", "--egress-tape", egTapePath, "--yes", "--strict"]
+    if runInDir(root, cmProofOk[..], b"", outBuf[..], &mut n) != 0 {
+        return fail("v08-commit-proof-ok", outBuf[0..n].as_str())
+    }
+    let logProofBody = ["log", "-1", "--format=%B"]
+    var pln = 0usize
+    let _ = runGit(vRepo, logProofBody[..], outBuf[..], &mut pln)
+    let pMsg = outBuf[0..pln].as_str()
+    if !str.contains(pMsg, "Inu-Proof-Digest: sha256:") ||
+       !str.contains(pMsg, "Inu-Verify-Blocks: 1/1") ||
+       !str.contains(pMsg, "Inu-Cap-Delta: none") ||
+       !str.contains(pMsg, "Inu-Egress-Tape: sha256:") {
+        return fail("v08-commit-proof-trailers", pMsg)
+    }
+
+    // 10e. `inu pr --proof-file` AND `inu pr --proof-gate` merge grounded Proof & Capability Summary into ## Evidence!
+    let prProofFile = [inuBin, "pr", "-C", vRepo, "--harness", hPrOk, "--head", "feat/proof-demo", "--proof-file", receiptPath, "--egress-tape", egTapePath, "--template=false", "--dry-run", "--strict"]
+    if runInDir(root, prProofFile[..], b"", outBuf[..], &mut n) != 0 {
+        return fail("v08-pr-proof-file", outBuf[0..n].as_str())
+    }
+    let prPfOut = outBuf[0..n].as_str()
+    if !str.contains(prPfOut, "## Evidence") ||
+       !str.contains(prPfOut, "### Proof & Capability Summary") ||
+       !str.contains(prPfOut, "1/1 PROVED") ||
+       !str.contains(prPfOut, "| Egress Tape | `sha256:") {
+        return fail("v08-pr-proof-file-body", prPfOut)
+    }
+    let prProofGate = [inuBin, "pr", "-C", vRepo, "--harness", hPrOk, "--head", "feat/proof-demo", "--proof-gate", "--require-verify", "--template=false", "--dry-run", "--strict"]
+    if runInDir(root, prProofGate[..], b"", outBuf[..], &mut n) != 0 || !str.contains(outBuf[0..n].as_str(), "1/1 PROVED") {
+        return fail("v08-pr-proof-gate", outBuf[0..n].as_str())
+    }
+    pass("v0.8.0 Frontier 1: verify-patch (cap-creep, verify, zero-alloc, diff-scope), commit --proof-gate trailers, pr --proof-file/--proof-gate evidence")
     return true
 }
 
