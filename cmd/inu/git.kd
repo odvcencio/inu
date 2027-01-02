@@ -24,6 +24,8 @@ struct OneshotModelCfg {
     egressSock: str,
     egressModelSock: str,
     egressUrl: str,
+    awsRegion: str,
+    awsProfile: str,
     timeoutMs: u64,
     verbose: bool,
     minimal: bool,
@@ -216,18 +218,30 @@ func parseCursorResultEnvelope(raw: []u8, mut outDst: []mut u8, stats: &mut Ones
     return outDst[0..resStr.len]
 }
 
-// Unified oneshot generator shared by `inu commit` and `inu pr`.
-// Supports `--cursor [MODEL]`, `--local MODEL` (loopback, `--peer`, and `k8d` `egress.sock`),
-// and `--harness /abs/path`.
+// Unified oneshot generator shared by `inu commit`, `inu pr`, and host LLM agent turns.
+// Supports `--cursor`, `--openrouter`, `--bedrock`, `--codex`, `--claude`, `--local`, and `--harness`.
 func generateOneshot(
     cfg: &OneshotModelCfg,
     systemPrompt: str,
     userPrompt: str,
     mut outDst: []mut u8,
     stats: &mut OneshotStats,
-) -> []u8 uses /net:rw, /env:ro, /fs:rw, /proc:exec, /io/stderr:wo {
+) -> []u8 uses /net:rw, /env:ro, /fs:rw, /proc:exec, /clock:ro, /rand:ro, /io/stderr:wo {
     *stats = OneshotStats.{  }
     let timeoutMs = if cfg.timeoutMs > 0 && cfg.timeoutMs <= 3600000 { cfg.timeoutMs as i64 } else { 180000i64 }
+
+    if cfg.backend == "--openrouter" {
+        return callOpenRouter(cfg, systemPrompt, userPrompt, outDst, stats)
+    }
+    if cfg.backend == "--bedrock" {
+        return callBedrock(cfg, systemPrompt, userPrompt, outDst, stats)
+    }
+    if cfg.backend == "--codex" {
+        return callCodexCli(cfg, systemPrompt, userPrompt, outDst, stats)
+    }
+    if cfg.backend == "--claude" {
+        return callClaudeCli(cfg, systemPrompt, userPrompt, outDst, stats)
+    }
 
     if cfg.backend == "--harness" {
         if !safePath(cfg.harness) || !fs.exists(cfg.harness) {
@@ -281,6 +295,8 @@ func generateOneshot(
             return b""
         }
         let argv = [
+            "-C",
+            emptyWs,
             agentBin,
             "--print",
             "--mode",

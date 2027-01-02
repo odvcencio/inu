@@ -37,6 +37,8 @@ struct Config {
     egressSock: str,
     egressModelSock: str,
     egressUrl: str,
+    awsRegion: str,
+    awsProfile: str,
     replayTarget: str,
     hasFromStep: bool,
     fromStep: u64,
@@ -60,21 +62,21 @@ func usage() uses /io/stdout:wo {
     println("""
         Inu (β&)   A Kuda coding agent for Cells and Eusocia
 
-        inu [-p TEXT] [--local MODEL | --harness PATH | --model PATH] [--tier=1|2] [--warm] [--json]
+        inu [-p TEXT] [--local M | --openrouter [M] | --bedrock [M] | --codex [M] | --claude [M] | --cursor [M] | --harness P | --model P] [--tier=1|2] [--warm] [--json]
         inu assign NAME [-p TEXT] [--after NAME]
-        inu run [--local MODEL | --harness PATH | --model PATH] [--tier=1|2] [--warm] [--json]
+        inu run [--local M | --openrouter [M] | --bedrock [M] | --codex [M] | --claude [M] | --cursor [M] | --harness P | --model P] [--tier=1|2] [--warm] [--json]
         inu run --stdio
-        inu chat [--local MODEL | --model PATH] [--tier=1|2] [--warm]
-        inu plan|review -p TEXT [--local MODEL | --stdio] [--tier=1|2] [--warm]
-        inu execute ID [--local MODEL | --model PATH | --stdio] [--tier=1|2] [--warm]
-        inu resume ID [-p FOLLOWUP] [--local MODEL | --model PATH | --stdio] [--tier=1|2] [--warm]
+        inu chat [--local M | --openrouter [M] | --bedrock [M] | --codex [M] | --claude [M] | --cursor [M] | --model P] [--tier=1|2] [--warm]
+        inu plan|review -p TEXT [--local M | --openrouter [M] | --bedrock [M] | --codex [M] | --claude [M] | --cursor [M] | --stdio] [--tier=1|2] [--warm]
+        inu execute ID [--local M | --openrouter [M] | --bedrock [M] | --codex [M] | --claude [M] | --cursor [M] | --model P | --stdio] [--tier=1|2] [--warm]
+        inu resume ID [-p FOLLOWUP] [--local M | --openrouter [M] | --bedrock [M] | --codex [M] | --claude [M] | --cursor [M] | --model P | --stdio] [--tier=1|2] [--warm]
         inu session list | session status ID | session export ID | session trace ID
         inu tape export ID [-o FILE]
         inu replay TARGET [--from-step N] [--override-prompt TEXT] [--dir PATH] [--tier=1|2] [--warm] [--json]
         inu commit [-C DIR] [--paths PATH] [--exclusive] [--split | --squash REF] [--strict] [--dry-run] [--yes]
         inu pr [-C DIR] [--base B] [--head H] [--context-file FILE] [--template] [--strict] [--dry-run] [--yes]
         inu doctor | info
-        inu swarm [--local MODEL | --harness PATH | --model PATH] [--tier=1|2] [--warm] [--concurrency N] [--emit]
+        inu swarm [--local M | --openrouter [M] | --bedrock [M] | --codex [M] | --claude [M] | --cursor [M] | --harness P | --model P] [--tier=1|2] [--warm] [--concurrency N] [--emit]
 
         Omit -p to read a prompt from stdin. Assign writes one JSON line.
         Run reads one assignment. Swarm reads a batch of assignments.
@@ -86,12 +88,20 @@ func usage() uses /io/stdout:wo {
         --kuda mounts the host Kuda toolchain read-only into the cell.
         --factotum-sock PATH forwards a validated Unix domain socket to cells ws run.
         --egress-sock PATH forwards a validated Unix domain socket to cells ws run.
-        --egress-model-sock PATH routes --local LLM calls over a k8d egress.sock Unix socket.
-        --egress-url URL sets the upstream LLM endpoint sent over --egress-model-sock or --egress-sock.
+        --egress-model-sock PATH routes --local/--openrouter/--bedrock LLM calls over k8d egress.sock.
+        --egress-url URL sets the upstream LLM endpoint sent over --egress-model-sock or --egress-sock (--local).
         --local uses chat completions on 127.0.0.1 (INU_PORT, default 11434) unless --egress-url is set.
+        --openrouter [MODEL] calls OpenRouter over native HTTPS (OPENROUTER_API_KEY) or egress.sock.
+        --bedrock [MODEL] calls AWS Bedrock Converse over native HTTPS (SigV4 / Bearer) or egress.sock.
+        --aws-region / --bedrock-region REGION overrides the AWS region for --bedrock.
+        --aws-profile PROFILE selects the ~/.aws/credentials & ~/.aws/config profile for --bedrock.
+        --codex [MODEL] invokes Codex CLI strictly read-only in an empty 0700 workspace.
+        --claude, --claude-code [MODEL] invokes Claude Code CLI strictly read-only in an empty 0700 workspace.
+        --cursor [MODEL] invokes Cursor CLI strictly read-only (--mode ask) in an empty 0700 workspace.
+        --backend NAME selects cursor|openrouter|bedrock|codex|claude|claude-code|local|harness.
         --coordinator PATH calls a trusted host program with worker events.
         --peer IP:PORT sends --local requests to an explicit tailnet IPv4 peer.
-        --reasoning auto|low|medium|high|xhigh enables local model reasoning.
+        --reasoning, --effort auto|low|medium|high|xhigh sets model reasoning effort.
         Auto uses medium for planning, review and failed commands.
         --harness accepts an executable that reads a prompt on stdin.
         --model accepts a JSON decision adapter for the native tool loop.
@@ -204,12 +214,13 @@ func splitEqFlag(arg: str) -> (str, str, bool) {
     return (arg, "", false)
 }
 
-func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /proc:exec, /fs:rw, /env:ro, /rand:ro {
+func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /proc:exec, /fs:rw, /env:ro, /rand:ro, /clock:ro {
     let argc = os.argc()
     var i = 1usize
     var cfg = Config.{ mode: "prompt", backend: "--harness", timeout: "3600000", workerTimeout: "0", tier: "1" }
     var t = Task.{ name: "inu" }
     var tierSet = false
+    var backendSet = false
     if i < argc {
         let arg = os.argv(i)
         if arg == "--help" || arg == "help" || arg == "-h" {
@@ -306,9 +317,22 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
                 cfg.ack = true
                 continue
             }
-            if flag == "--stdio" && (cfg.mode == "run" || cfg.mode == "resume" || cfg.mode == "replay" || cfg.intent.len > 0) && cfg.driver.len == 0 && cfg.ticket.len == 0 {
+            if flag == "--stdio" && (cfg.mode == "run" || cfg.mode == "resume" || cfg.mode == "replay" || cfg.intent.len > 0) && !backendSet && cfg.ticket.len == 0 {
                 cfg.backend = "--stdio"
                 cfg.report = true
+                backendSet = true
+                continue
+            }
+            if (flag == "--cursor" || flag == "--openrouter" || flag == "--bedrock" || flag == "--codex" || flag == "--claude" || flag == "--claude-code") && cfg.mode != "assign" {
+                if backendSet {
+                    return failUsage("choose only one backend")
+                }
+                cfg.backend = if flag == "--claude-code" { "--claude" } else { flag }
+                backendSet = true
+                if i < argc && !str.starts_with(os.argv(i), "-") {
+                    cfg.driver = os.argv(i)
+                    i += 1
+                }
                 continue
             }
             if flag == "--emit" && cfg.mode == "swarm" {
@@ -371,11 +395,38 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
                 return failUsage("verification command too long")
             }
             cfg.verification = v
-        } else if flag == "--reasoning" && cfg.effort.len == 0 && cfg.mode != "assign" {
+        } else if (flag == "--reasoning" || flag == "--effort") && cfg.effort.len == 0 && cfg.mode != "assign" {
             if v != "auto" && v != "low" && v != "medium" && v != "high" && v != "xhigh" {
-                return failUsage("expected auto, low, medium, high or xhigh for --reasoning")
+                return failUsage("expected auto, low, medium, high or xhigh for --reasoning/--effort")
             }
             cfg.effort = v
+        } else if (flag == "--aws-region" || flag == "--bedrock-region") && cfg.awsRegion.len == 0 && cfg.mode != "assign" {
+            if !validAwsRegion(v) {
+                return failUsage("invalid AWS region for --aws-region")
+            }
+            cfg.awsRegion = v
+        } else if flag == "--aws-profile" && cfg.awsProfile.len == 0 && cfg.mode != "assign" {
+            if !validAwsProfile(v) {
+                return failUsage("invalid AWS profile for --aws-profile")
+            }
+            cfg.awsProfile = v
+        } else if flag == "--backend" && cfg.mode != "assign" {
+            if backendSet {
+                return failUsage("choose only one backend")
+            }
+            let norm = normalizeBackendFlag(v)
+            if norm.len == 0 {
+                return failUsage("unknown --backend (expected cursor|openrouter|bedrock|codex|claude|claude-code|local|harness)")
+            }
+            cfg.backend = norm
+            backendSet = true
+        } else if (flag == "--cursor" || flag == "--openrouter" || flag == "--bedrock" || flag == "--codex" || flag == "--claude" || flag == "--claude-code") && cfg.mode != "assign" {
+            if backendSet {
+                return failUsage("choose only one backend")
+            }
+            cfg.backend = if flag == "--claude-code" { "--claude" } else { flag }
+            cfg.driver = v
+            backendSet = true
         } else if flag == "--peer" && cfg.peer.len == 0 && cfg.mode != "assign" {
             if !validPeer(v) {
                 return failUsage("expected tailnet IPv4:port, e.g. 100.64.0.1:8421")
@@ -416,9 +467,13 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
             t.prompt = v
         } else if flag == "--ticket" && cfg.backend != "--stdio" && cfg.mode == "run" && cfg.ticket.len == 0 {
             cfg.ticket = v
-        } else if (flag == "--harness" || flag == "--model" || flag == "--local") && cfg.backend != "--stdio" && cfg.mode != "assign" && cfg.driver.len == 0 {
+        } else if (flag == "--harness" || flag == "--model" || flag == "--local") && cfg.mode != "assign" {
+            if backendSet {
+                return failUsage("choose only one backend")
+            }
             cfg.driver = v
             cfg.backend = flag
+            backendSet = true
         } else {
             return failUsage("invalid or repeated option. See inu --help")
         }
@@ -453,8 +508,8 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
         if cfg.peer.len > 0 {
             return failUsage("--egress-url cannot be combined with --peer")
         }
-    } else if cfg.egressModelSock.len > 0 {
-        return failUsage("--egress-model-sock requires --egress-url and --local MODEL")
+    } else if cfg.egressModelSock.len > 0 && cfg.backend != "--openrouter" && cfg.backend != "--bedrock" {
+        return failUsage("--egress-model-sock requires --openrouter, --bedrock, or --local MODEL with --egress-url")
     }
 
     if cfg.mode == "replay" {
@@ -462,7 +517,7 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
             return failUsage("--override-prompt requires --from-step N")
         }
         if !cfg.hasFromStep {
-            if cfg.backend.len > 0 || cfg.driver.len > 0 || cfg.coordinator.len > 0 || cfg.verification.len > 0 || cfg.effort.len > 0 || cfg.peer.len > 0 || cfg.egressUrl.len > 0 || cfg.egressModelSock.len > 0 || cfg.trace {
+            if backendSet || cfg.backend.len > 0 || cfg.driver.len > 0 || cfg.coordinator.len > 0 || cfg.verification.len > 0 || cfg.effort.len > 0 || cfg.peer.len > 0 || cfg.egressUrl.len > 0 || cfg.egressModelSock.len > 0 || cfg.trace {
                 return failUsage("offline replay makes zero LLM calls; pass --from-step N to fork to a live backend")
             }
             return replayCommand(&cfg)
@@ -473,7 +528,7 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
                 cfg.backend = "--harness"
                 cfg.driver = envHarness
             } else {
-                return failUsage("--from-step requires --local MODEL, --model PATH, --harness PATH or --stdio")
+                return failUsage("--from-step requires a backend (--local, --openrouter, --bedrock, --codex, --claude, --cursor, --model, --harness, or --stdio)")
             }
         }
     }
@@ -481,11 +536,11 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
     if cfg.trace && !glimmer(&cfg) {
         return failUsage("--trace requires the native Glimmer model with --local")
     }
-    if cfg.coordinator.len > 0 && cfg.backend != "--local" && cfg.backend != "--model" {
-        return failUsage("--coordinator requires --local or --model")
+    if cfg.coordinator.len > 0 && !isHostLlmBackend(cfg.backend) && cfg.backend != "--model" {
+        return failUsage("--coordinator requires a host LLM backend or --model")
     }
-    if cfg.effort.len > 0 && cfg.backend != "--local" {
-        return failUsage("--reasoning requires --local MODEL")
+    if cfg.effort.len > 0 && !isHostLlmBackend(cfg.backend) {
+        return failUsage("--reasoning/--effort requires a host LLM backend")
     }
     if cfg.peer.len > 0 && cfg.backend != "--local" {
         return failUsage("--peer requires --local MODEL")
@@ -494,18 +549,22 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
         return failUsage("use Eusocia run history for swarm progress")
     }
     if cfg.backend == "--harness" && (cfg.mode == "chat" || cfg.mode == "resume" || cfg.intent.len > 0 || cfg.verification.len > 0 || cfg.maxArg.len > 0) {
-        return failUsage("choose --stdio, --model PATH or --local MODEL for the tool loop")
+        return failUsage("choose --stdio, --model PATH, or a host LLM backend for the tool loop")
     }
     if cfg.backend == "--local" {
         if !validModel(cfg.driver) {
             return failUsage("invalid local model name")
+        }
+    } else if cfg.backend == "--openrouter" || cfg.backend == "--bedrock" || cfg.backend == "--codex" || cfg.backend == "--claude" || cfg.backend == "--cursor" {
+        if cfg.driver.len > 0 && !validModelForBackend(cfg.backend, cfg.driver) {
+            return failUsage("invalid model slug for selected backend")
         }
     } else if cfg.mode != "assign" && cfg.backend != "--stdio" {
         if cfg.driver.len == 0 {
             cfg.driver = os.env("INU_HARNESS") ?? ""
         }
         if !safePath(cfg.driver) || !fs.exists(cfg.driver) {
-            return failUsage("set --local MODEL, --harness PATH or --model PATH")
+            return failUsage("set --local, --openrouter, --bedrock, --codex, --claude, --cursor, --harness PATH or --model PATH")
         }
     }
     if cfg.mode == "replay" {

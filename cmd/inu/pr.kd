@@ -108,11 +108,19 @@ func prUsage() uses /io/stdout:wo {
           --no-update                Fail instead of updating an existing open PR for --head
           --yes                      Skip confirmation prompt
           --cursor [MODEL]           Use Cursor CLI read-only (--mode ask) backend
+          --openrouter [MODEL]       Use OpenRouter native HTTPS (OPENROUTER_API_KEY) or egress.sock
+          --bedrock [MODEL]          Use AWS Bedrock Converse native HTTPS (SigV4 / Bearer) or egress.sock
+          --aws-region REGION        Override AWS region for --bedrock (alias: --bedrock-region)
+          --aws-profile PROFILE      Select ~/.aws/credentials & ~/.aws/config profile for --bedrock
+          --codex [MODEL]            Use Codex CLI strictly read-only in an isolated empty 0700 workspace
+          --claude, --claude-code [M] Use Claude Code CLI strictly read-only in an isolated empty 0700 workspace
+          --backend NAME             Select backend (cursor|openrouter|bedrock|codex|claude|claude-code|local|harness; env INU_BACKEND)
+          --model MODEL              Override model slug (with --backend)
           --local MODEL              Use local/peer/egress OpenAI/Anthropic endpoint
           --peer IP:PORT             Tailnet IPv4:port peer for --local
-          --egress-sock PATH         k8d egress.sock (S_IFSOCK) for --local --egress-url
-          --egress-model-sock PATH   Dedicated egress.sock (S_IFSOCK) for --local --egress-url
-          --egress-url URL           Upstream LLM URL sent over egress.sock
+          --egress-sock PATH         k8d egress.sock (S_IFSOCK) for --openrouter/--bedrock/--local
+          --egress-model-sock PATH   Dedicated egress.sock (S_IFSOCK) for --openrouter/--bedrock/--local
+          --egress-url URL           Upstream LLM URL sent over egress.sock (--local)
           --harness PATH             Use executable harness reading prompt on stdin
           --effort, --reasoning LVL  Reasoning effort: low|medium|high|xhigh
           --timeout-ms N             Model generation timeout in milliseconds (default: 180000)
@@ -823,13 +831,14 @@ func findOpenPrUrl(repoDir: str, headBranch: str, mut urlOut: []mut u8) -> (bool
     return (true, url)
 }
 
-func prCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, /proc:exec, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+func prCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, /proc:exec, /rand:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     var opts = PrOpts.{
         model: OneshotModelCfg.{ backend: "", timeoutMs: 180000 },
         diffBudget: DEFAULT_PR_DIFF_BUDGET,
         useTemplate: true,
         breaking: "auto",
     }
+    var explicitModel = ""
     var i = 2usize
     while i < argc {
         let raw = os.argv(i)
@@ -855,12 +864,16 @@ func prCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, 
             if flag == "--verbose" { opts.model.verbose = true; continue }
             if flag == "--minimal-output" || flag == "--min" { opts.model.minimal = true; continue }
             if flag == "--json" { opts.reportJson = true; continue }
-            if flag == "--cursor" {
+            if flag == "--cursor" || flag == "--openrouter" || flag == "--bedrock" || flag == "--codex" || flag == "--claude" || flag == "--claude-code" {
                 if opts.model.backend.len > 0 {
-                    return failUsage("choose only one backend: --cursor, --local, or --harness")
+                    return failUsage("choose only one backend")
                 }
-                opts.model.backend = "--cursor"
-                if i < argc && !str.starts_with(os.argv(i), "-") && validCursorModelSlug(os.argv(i)) {
+                let canonFlag = if flag == "--claude-code" { "--claude" } else { flag }
+                opts.model.backend = canonFlag
+                if i < argc && !str.starts_with(os.argv(i), "-") {
+                    if !validModelForBackend(canonFlag, os.argv(i)) {
+                        return failUsage("invalid model slug for selected backend")
+                    }
                     opts.model.model = os.argv(i)
                     i += 1
                 }
@@ -932,24 +945,48 @@ func prCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, 
                 }
             }
             opts.title = text.TrimAscii(v.bytes()).as_str()
-        } else if flag == "--cursor" {
+        } else if flag == "--backend" {
             if opts.model.backend.len > 0 {
-                return failUsage("choose only one backend: --cursor, --local, or --harness")
+                return failUsage("choose only one backend")
             }
-            opts.model.backend = "--cursor"
+            let norm = normalizeBackendFlag(v)
+            if norm.len == 0 {
+                return failUsage("unknown --backend (expected cursor|openrouter|bedrock|codex|claude|claude-code|local|harness)")
+            }
+            opts.model.backend = norm
+        } else if flag == "--model" {
+            if explicitModel.len > 0 {
+                return failUsage("repeated --model option")
+            }
+            explicitModel = v
+        } else if flag == "--cursor" || flag == "--openrouter" || flag == "--bedrock" || flag == "--codex" || flag == "--claude" || flag == "--claude-code" {
+            if opts.model.backend.len > 0 {
+                return failUsage("choose only one backend")
+            }
+            opts.model.backend = if flag == "--claude-code" { "--claude" } else { flag }
             opts.model.model = v
         } else if flag == "--local" {
             if opts.model.backend.len > 0 {
-                return failUsage("choose only one backend: --cursor, --local, or --harness")
+                return failUsage("choose only one backend")
             }
             opts.model.backend = "--local"
             opts.model.model = v
         } else if flag == "--harness" {
             if opts.model.backend.len > 0 {
-                return failUsage("choose only one backend: --cursor, --local, or --harness")
+                return failUsage("choose only one backend")
             }
             opts.model.backend = "--harness"
             opts.model.harness = v
+        } else if flag == "--aws-region" || flag == "--bedrock-region" {
+            if !validAwsRegion(v) {
+                return failUsage("invalid AWS region for --aws-region")
+            }
+            opts.model.awsRegion = v
+        } else if flag == "--aws-profile" {
+            if !validAwsProfile(v) {
+                return failUsage("invalid AWS profile for --aws-profile")
+            }
+            opts.model.awsProfile = v
         } else if flag == "--peer" {
             if !validPeer(v) {
                 return failUsage("expected tailnet IPv4:port for --peer")
@@ -988,7 +1025,32 @@ func prCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, 
         return failUsage("-C/--dir must be an existing directory")
     }
     if opts.model.backend.len == 0 {
-        opts.model.backend = "--cursor"
+        let envB = os.env("INU_BACKEND") ?? ""
+        if envB.len > 0 {
+            let norm = normalizeBackendFlag(envB)
+            if norm.len == 0 {
+                return failUsage("invalid INU_BACKEND (expected cursor|openrouter|bedrock|codex|claude|claude-code|local|harness)")
+            }
+            opts.model.backend = norm
+        } else {
+            opts.model.backend = "--cursor"
+        }
+    }
+    if explicitModel.len > 0 {
+        if opts.model.backend == "--harness" {
+            if opts.model.harness.len > 0 {
+                return failUsage("conflicting --harness and --model options")
+            }
+            opts.model.harness = explicitModel
+        } else {
+            if opts.model.model.len > 0 {
+                return failUsage("conflicting model specifications")
+            }
+            opts.model.model = explicitModel
+        }
+    }
+    if opts.model.backend == "--harness" && opts.model.harness.len == 0 {
+        opts.model.harness = os.env("INU_HARNESS") ?? ""
     }
     if opts.model.egressSock.len > 0 && !validUnixSocket(opts.model.egressSock) {
         return failUsage("--egress-sock must be an existing Unix domain socket (S_IFSOCK)")
@@ -1000,6 +1062,8 @@ func prCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, 
         if !validEgressUrl(opts.model.egressUrl) || opts.model.backend != "--local" || (opts.model.egressSock.len == 0 && opts.model.egressModelSock.len == 0) || opts.model.peer.len > 0 {
             return failUsage("--egress-url requires --local MODEL and --egress-model-sock/--egress-sock (without --peer)")
         }
+    } else if opts.model.egressModelSock.len > 0 && opts.model.backend != "--openrouter" && opts.model.backend != "--bedrock" {
+        return failUsage("--egress-model-sock requires --openrouter, --bedrock, or --local MODEL with --egress-url")
     }
 
     // Resolve head and base branches cleanly (independent of checked-out worktree when --head set).

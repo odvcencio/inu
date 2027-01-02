@@ -106,7 +106,7 @@ func action(data: []u8, mut args: []mut str) -> i32 {
 }
 
 // Persist the outcome before asking for another action.
-func loopTask(cfg: &Config, t: &Task, c: &Cell) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, /proc:exec, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+func loopTask(cfg: &Config, t: &Task, c: &Cell) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, /proc:exec, /rand:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     if coordinate(cfg, t, c, "start", t.prompt, 0) < 0 {
         return result(t, c.name, 125, b"inu: coordinator rejected start", cfg.report)
     }
@@ -119,8 +119,8 @@ func loopTask(cfg: &Config, t: &Task, c: &Cell) -> i32 uses /net:rw, /env:ro, /i
         if cfg.progress {
             eprintln("inu: {} model turn {} ({} bytes)", c.name, turn + 1, payload.len)
         }
-        if cfg.backend == "--local" {
-            if !localDecision(cfg, c.name, payload) {
+        if isHostLlmBackend(cfg.backend) {
+            if !hostLlmDecision(cfg, c.name, payload) {
                 return result(t, c.name, 125, b"inu: chat request failed or returned an incomplete or ambiguous decision. Resume the session to retry\n", cfg.report)
             }
         } else if cfg.backend == "--stdio" {

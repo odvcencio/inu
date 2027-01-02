@@ -961,6 +961,8 @@ func setup() -> bool uses /proc:exec, /fs:rw, /env:ro {
         "harness-pr-breaking",
         "harness-pr-tmpl",
         "gh",
+        "codex",
+        "claude",
     ]
     for r in roles {
         var lBuf: [640]u8
@@ -993,11 +995,15 @@ func cleanup() uses /proc:exec {
     }
 }
 
-func main() -> i32 uses /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /proc:exec, /fs:rw, /env:ro {
+func main() -> i32 uses /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /proc:exec, /fs:rw, /env:ro, /clock:ro, /net:rw {
     let argc = os.argc()
     let (handled, mockRc) = maybeRunMockRole(argc)
     if handled {
         return mockRc
+    }
+    let (pHandled, pRc) = maybeRunProviderCliMock(argc)
+    if pHandled {
+        return pRc
     }
 
     var runLive = false
@@ -1014,6 +1020,9 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /proc:exec, 
     defer cleanup()
 
     if !runOfflineSuite() {
+        return 1
+    }
+    if !runProvidersLiveSuite() {
         return 1
     }
     if runLive {
