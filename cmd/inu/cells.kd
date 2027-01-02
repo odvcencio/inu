@@ -576,10 +576,11 @@ func runTask(cfg: &Config, t: &Task) -> i32 uses /net:rw, /env:ro, /io/stdin:ro,
         return failUsage("use a project directory with a shorter path")
     }
     var effCfg = *cfg
+    let external = isExternalBackend(effCfg.backend)
     var derivedPolBuf: [576]u8
     if effCfg.deriveSandbox && effCfg.capPolicy.len == 0 {
         let derivedPath = concat(dir, "/derived-policy.json", derivedPolBuf[..])
-        if !deriveSandboxPolicyForDir(cwd, derivedPath) {
+        if !deriveSandboxPolicyForDir(cwd, derivedPath, !external) {
             return failUsage("failed deriving cells.policy/v1 sandbox policy (--derive-sandbox)")
         }
         if cellsSupportsCapPolicy() {
@@ -592,7 +593,6 @@ func runTask(cfg: &Config, t: &Task) -> i32 uses /net:rw, /env:ro, /io/stdin:ro,
         fs.unlink(c.adapter)
         fs.unlink(c.kudaBin)
     }
-    let external = isExternalBackend(effCfg.backend)
     if !external && !stageDriver(effCfg.driver, c.adapter) {
         return failUsage("cannot stage executable adapter")
     }

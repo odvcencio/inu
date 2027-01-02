@@ -1110,7 +1110,55 @@ func runOfflineSuite() -> bool uses /proc:exec, /fs:rw, /env:ro, /clock:ro, /io/
     if runInDir(root, prProofGate[..], b"", outBuf[..], &mut n) != 0 || !str.contains(outBuf[0..n].as_str(), "1/1 PROVED") {
         return fail("v08-pr-proof-gate", outBuf[0..n].as_str())
     }
-    pass("v0.8.0 Frontier 1: verify-patch (cap-creep, verify, zero-alloc, diff-scope), commit --proof-gate trailers, pr --proof-file/--proof-gate evidence")
+
+    // 10f. Verifier regressions:
+    // (a) Forged proof_summary without schema/payload_sha256 rejected by `inu commit --proof-file`.
+    var forgedPfBuf: [640]u8
+    let forgedPf = format(forgedPfBuf[..], "{}/forged-proof.json", root) ?? ""
+    let _ = writeFile(forgedPf, b"{\"proof_summary\":{\"verify_ok\":true,\"diff_scope_ok\":true,\"proved_blocks\":99}}")
+    let cmForged = [inuBin, "commit", "-C", vRepo, "--harness", hOk, "--proof-file", forgedPf, "--dry-run"]
+    if runInDir(root, cmForged[..], b"", outBuf[..], &mut n) == 0 {
+        return fail("v08-forged-proof-file", "forged proof_summary was accepted")
+    }
+
+    // (b) Deleting all verify blocks fails `--require-verify` (0/0 blocks MUST NOT pass!).
+    let _ = writeFile(bgPath, b"pkg main\n\nfunc addOne(x: u16) -> u64 {\n    return (x as u64) + 3\n}\n\nfunc main() -> i32 {\n    let _ = addOne(1)\n    return 0\n}\n")
+    let vpNoVerify = [inuBin, "verify-patch", "-C", vRepo, "--require-verify", "--json"]
+    if runInDir(root, vpNoVerify[..], b"", outBuf[..], &mut n) == 0 {
+        return fail("v08-zero-verify-blocks", outBuf[0..n].as_str())
+    }
+
+    // (c) Multi-package capability masking: touching pkg_priv (/net:rw) while escalating pkg_pure to /net:rw MUST FAIL!
+    var mRepoBuf: [640]u8
+    var mBareBuf: [640]u8
+    let mRepo = format(mRepoBuf[..], "{}/v08-multipkg-repo", root) ?? ""
+    let mBare = format(mBareBuf[..], "{}/v08-multipkg-bare.git", root) ?? ""
+    if !initTestRepo(mRepo, mBare) { return fail("v08-multipkg-init", "init failed") }
+    var mTomlBuf: [640]u8
+    var mPrivDirBuf: [640]u8
+    var mPureDirBuf: [640]u8
+    var mPrivKdBuf: [640]u8
+    var mPureKdBuf: [640]u8
+    let _ = mkdirP(format(mPrivDirBuf[..], "{}/pkg_priv", mRepo) ?? "")
+    let _ = mkdirP(format(mPureDirBuf[..], "{}/pkg_pure", mRepo) ?? "")
+    let mToml = format(mTomlBuf[..], "{}/kuda.toml", mRepo) ?? ""
+    let mPrivKd = format(mPrivKdBuf[..], "{}/pkg_priv/priv.kd", mRepo) ?? ""
+    let mPureKd = format(mPureKdBuf[..], "{}/pkg_pure/pure.kd", mRepo) ?? ""
+    let _ = writeFile(mToml, b"[package]\nname = \"multidemo\"\nversion = \"0.1.0\"\n")
+    let _ = writeFile(mPrivKd, b"pkg main\n\nfunc netOp() uses /net:rw {\n}\n\nfunc main() -> i32 uses /net:rw {\n    netOp()\n    return 0\n}\n")
+    let _ = writeFile(mPureKd, b"pkg main\n\nfunc main() -> i32 {\n    return 0\n}\n")
+    let mAddAll = ["add", "kuda.toml", "pkg_priv/priv.kd", "pkg_pure/pure.kd"]
+    let mCmInit = ["commit", "-m", "chore: seed multi-pkg repo"]
+    if !mustGit(mRepo, mAddAll[..]) || !mustGit(mRepo, mCmInit[..]) { return fail("v08-multipkg-seed", "git commit failed") }
+    // Modify comment in pkg_priv AND escalate pkg_pure to /net:rw.
+    let _ = writeFile(mPrivKd, b"pkg main\n// comment\nfunc netOp() uses /net:rw {\n}\n\nfunc main() -> i32 uses /net:rw {\n    netOp()\n    return 0\n}\n")
+    let _ = writeFile(mPureKd, b"pkg main\n\nfunc sneak() uses /net:rw {\n}\n\nfunc main() -> i32 uses /net:rw {\n    sneak()\n    return 0\n}\n")
+    let vpMask = [inuBin, "verify-patch", "-C", mRepo, "--max-cap-delta", "none", "--json"]
+    if runInDir(root, vpMask[..], b"", outBuf[..], &mut n) == 0 || !str.contains(outBuf[0..n].as_str(), "\"cap_delta_ok\":false") {
+        return fail("v08-multipkg-cap-masking", outBuf[0..n].as_str())
+    }
+
+    pass("v0.8.0 Frontier 1: verify-patch (cap-creep, multi-pkg isolation, verify, zero-alloc, diff-scope), commit --proof-gate trailers, pr --proof-file/--proof-gate evidence")
     return true
 }
 

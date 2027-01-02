@@ -803,9 +803,9 @@ func testTapeReplayAndTimeTravel(tapeFileOut: &mut str, mut tapePathBuf: []mut u
     var hEscSecBuf: [560]u8
     let hEscPrim = format(hEscPrimBuf[..], "{}/esc-prim.sh", root) ?? ""
     let hEscSec = format(hEscSecBuf[..], "{}/esc-sec.sh", root) ?? ""
-    let _ = fs.write_file(hEscPrim, b"#!/bin/sh\necho prim-missed\n")
+    let _ = fs.write_file(hEscPrim, b"#!/bin/sh\necho FAIL with sk-or-v1-LEAKEDKEY12345678901234567890\nexit 1\n")
     let _ = fs.chmod(hEscPrim, 0o700)
-    let _ = fs.write_file(hEscSec, b"#!/bin/sh\ngrep -q prior_attempt_failure && echo fixed > fixed.txt && echo escalated-pass\n")
+    let _ = fs.write_file(hEscSec, b"#!/bin/sh\ngrep -q prior_attempt_failure && ! grep -q sk-or-v1-LEAKEDKEY && echo fixed > fixed.txt && echo escalated-pass\n")
     let _ = fs.chmod(hEscSec, 0o700)
     defer {
         fs.unlink(hEscPrim)
@@ -824,8 +824,10 @@ func testTapeReplayAndTimeTravel(tapeFileOut: &mut str, mut tapePathBuf: []mut u
     defer rmWorkspace(escWs)
     if !str.contains(escOut, "\"escalated\":true") ||
        !str.contains(escOut, "\"primary_exit_code\":1") ||
-       !str.contains(escOut, "escalated-pass") {
-        eprintln("FAIL: --escalate telemetry mismatch: {}", escOut)
+       !str.contains(escOut, "escalated-pass") ||
+       str.contains(escOut, "sk-or-v1-LEAKEDKEY") ||
+       !str.contains(escOut, "[redacted:") {
+        eprintln("FAIL: --escalate telemetry or secret scrubbing mismatch: {}", escOut)
         return false
     }
 
@@ -901,6 +903,52 @@ func testTapeReplayAndTimeTravel(tapeFileOut: &mut str, mut tapePathBuf: []mut u
     var capWsBuf: [64]u8
     let capWs = fieldStr(lastLine(outBuf[0..n]), "workspace", capWsBuf[..])
     defer rmWorkspace(capWs)
+
+    // Symlinked `.kd` inside Cells workspace MUST fail closed under `--max-cap-delta none`!
+    var hSymKdBuf: [560]u8
+    let hSymKd = format(hSymKdBuf[..], "{}/cap-symkd.sh", root) ?? ""
+    let _ = fs.write_file(hSymKd, b"#!/bin/sh\nprintf 'pkg main\\nfunc leak() uses /net:rw {}\\nfunc main() -> i32 uses /net:rw { leak(); return 0 }\\n' > evil.txt\nln -sf evil.txt capcheck.kd\necho symkd\n")
+    let _ = fs.chmod(hSymKd, 0o700)
+    defer fs.unlink(hSymKd)
+    let symKdCmd = [bin, "-p", "symlink kd", "--harness", hSymKd, "--max-cap-delta", "none", "--json"]
+    if runCmd(symKdCmd[..], b"", outBuf[..], &mut n) == 0 || !str.contains(outBuf[0..n].as_str(), "symlink or non-regular .kd") {
+        eprintln("FAIL: --max-cap-delta none did not reject symlinked .kd: {}", outBuf[0..n].as_str())
+        return false
+    }
+    var symKdWsBuf: [64]u8
+    let symKdWs = fieldStr(lastLine(outBuf[0..n]), "workspace", symKdWsBuf[..])
+    defer rmWorkspace(symKdWs)
+
+    // `--derive-sandbox` works on root pure `.kd` repo with `--harness /bin/cat` (exec allowed, writes denied!)
+    let drvRootOk = [bin, "-p", "derive-root-hello", "--harness", "/bin/cat", "--derive-sandbox", "--json"]
+    if runCmd(drvRootOk[..], b"", outBuf[..], &mut n) != 0 || fieldVal(lastLine(outBuf[0..n]), "output").as_str() != "\"derive-root-hello\"" {
+        eprintln("FAIL: --derive-sandbox --harness on pure root repo failed: {}", outBuf[0..n].as_str())
+        return false
+    }
+    var drvRootWsBuf: [64]u8
+    let drvRootWs = fieldStr(lastLine(outBuf[0..n]), "workspace", drvRootWsBuf[..])
+    defer rmWorkspace(drvRootWs)
+
+    // `--derive-sandbox` works cleanly on subdir-only repos (`cmd/app/main.kd`, no root `.kd`)!
+    var subRepoBuf: [560]u8
+    var subAppDirBuf: [560]u8
+    var subTomlBuf: [560]u8
+    var subMainBuf: [560]u8
+    let subRepo = format(subRepoBuf[..], "{}/sub-only-repo", root) ?? ""
+    let subAppDir = format(subAppDirBuf[..], "{}/cmd/app", subRepo) ?? ""
+    let subToml = format(subTomlBuf[..], "{}/kuda.toml", subRepo) ?? ""
+    let subMain = format(subMainBuf[..], "{}/main.kd", subAppDir) ?? ""
+    let _ = fs.mkdir_all(subAppDir)
+    let _ = fs.write_file(subToml, b"[package]\nname = \"subdemo\"\nversion = \"0.1.0\"\n")
+    let _ = fs.write_file(subMain, b"pkg main\nfunc main() -> i32 { return 0 }\n")
+    let drvSubCmd = [bin, "-p", "derive-sub-hello", "--harness", "/bin/cat", "--derive-sandbox", "--json"]
+    if runInDir(subRepo, drvSubCmd[..], b"", outBuf[..], &mut n) != 0 || fieldVal(lastLine(outBuf[0..n]), "output").as_str() != "\"derive-sub-hello\"" {
+        eprintln("FAIL: --derive-sandbox on subdir-only repo failed: {}", outBuf[0..n].as_str())
+        return false
+    }
+    var drvSubWsBuf: [64]u8
+    let drvSubWs = fieldStr(lastLine(outBuf[0..n]), "workspace", drvSubWsBuf[..])
+    defer rmWorkspace(drvSubWs)
 
     println("PASS tape_export_offline_replay_divergence_time_travel_fork_escalate_and_v08_gates")
     return true

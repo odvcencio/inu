@@ -1,6 +1,8 @@
 pkg main
 
 import (
+    std.crypto
+    std.hex
     std.text
 )
 
@@ -85,8 +87,8 @@ test "parseKudaVerifyJson, parseKudaFactsZeroAlloc, and deriveCellsPolicyJsonFro
     assert(parseKudaFactsZeroAlloc(factsAlloc, &mut allocs) && allocs == 1)
 
     var roCaps = CapSet.{  }
-    capSetAdd(&mut roCaps, "/fs:ro")
     capSetAdd(&mut roCaps, "/clock:ro")
+    capSetAdd(&mut roCaps, "/fs:ro")
     var polBuf: [4096]u8
     let pol1 = deriveCellsPolicyJsonFromCaps(&roCaps, polBuf[..]).as_str()
     assert(str.contains(pol1, "\"schema\":\"cells.policy/v1\""))
@@ -94,6 +96,9 @@ test "parseKudaVerifyJson, parseKudaFactsZeroAlloc, and deriveCellsPolicyJsonFro
     assert(str.contains(pol1, "\"allow_write\":false"))
     assert(str.contains(pol1, "\"allow_exec\":false"))
     assert(str.contains(pol1, "\"allow_env\":false"))
+    assert(str.contains(pol1, "\"cap_flags\":1"))
+    assert(str.contains(pol1, "\"declared_uses\":[\"/clock:ro\",\"/fs:ro\"]"))
+    assert(str.contains(pol1, "\"syscalls\":[]"))
     assert(str.contains(pol1, "\"policy_sha256\":\""))
 
     capSetAdd(&mut roCaps, "/net:rw")
@@ -101,6 +106,7 @@ test "parseKudaVerifyJson, parseKudaFactsZeroAlloc, and deriveCellsPolicyJsonFro
     let pol2 = deriveCellsPolicyJsonFromCaps(&roCaps, polBuf[..]).as_str()
     assert(str.contains(pol2, "\"allow_net\":true"))
     assert(str.contains(pol2, "\"allow_write\":true"))
+    assert(str.contains(pol2, "\"cap_flags\":7"))
 }
 
 test "proof receipt round-trip, commit trailers, trailer stripping, and PR evidence table" {
@@ -155,6 +161,37 @@ test "proof receipt round-trip, commit trailers, trailer stripping, and PR evide
     let _ = tb2.Append(raw[0..raw.len - 1].as_str())
     let _ = tb2.Append(",\"ok\":true}")
     assert(!parseProofReceiptJson(tb2.Bytes(), &mut badParsed))
+
+    // Forged proof_summary without eusocia.provenance/v1 schema + payload_sha256 MUST fail closed!
+    let forgedProv = b"{\"proof_summary\":{\"verify_ok\":true,\"diff_scope_ok\":true,\"proved_blocks\":99}}"
+    assert(!parseProofReceiptJson(forgedProv, &mut badParsed))
+    let forgedProv2 = b"{\"schema\":\"eusocia.provenance/v1\",\"proof_summary\":{\"verify_ok\":true,\"cap_delta_ok\":true,\"diff_scope_ok\":true,\"proved_blocks\":99}}"
+    assert(!parseProofReceiptJson(forgedProv2, &mut badParsed))
+
+    // Valid signed eusocia.provenance/v1 passes with matching digest + HMAC key, fails on wrong key or cap_delta_ok=false!
+    let provCanon = b"{\"schema\":\"eusocia.provenance/v1\",\"proof_summary\":{\"verify_ok\":true,\"proved_blocks\":2,\"cap_delta\":\"none\",\"cap_delta_ok\":true,\"allocs_zero\":true,\"allocs_checked\":true,\"diff_scope_ok\":true,\"cost_micros\":100,\"egress_tape_sha256\":\"\"}}"
+    var pPayHex: [64]u8
+    let pPaySha = sha256HexBytes(provCanon, pPayHex[..])
+    assert(pPaySha.len == 64)
+    var pHmacDig: crypto.Sha256Digest
+    crypto.HmacSha256(b"test-prov-key", provCanon, &mut pHmacDig)
+    var pHmacHex: [64]u8
+    assert((hex.Encode(pHmacDig.bytes[..], pHmacHex[..]) ?? 0usize) == 64)
+    var signedProvBuf: [2048]u8
+    var spb = text.NewStringBuilder(signedProvBuf[..])
+    let _ = spb.Append(provCanon[0..provCanon.len - 1].as_str())
+    let _ = spb.Append(",\"payload_sha256\":\"")
+    let _ = spb.Append(pPaySha)
+    let _ = spb.Append("\",\"hmac_sha256\":\"")
+    let _ = spb.Append(pHmacHex[0..64].as_str())
+    let _ = spb.Append("\"}")
+    var provParsed = ProofReceipt.{  }
+    assert(parseProofReceiptJsonWithKey(spb.Bytes(), b"test-prov-key", &mut provParsed))
+    assert(provParsed.ok && provParsed.capDeltaOk && provParsed.provedBlocks == 2)
+    assert(!parseProofReceiptJsonWithKey(spb.Bytes(), b"wrong-key", &mut badParsed))
+
+    // OpenRouter secret pattern caught by containsSecretPattern.
+    assert(containsSecretPattern(b"FAIL with sk-or-v1-LEAKEDKEY12345678901234567890"))
 
     var trBuf: [1024]u8
     let tr = formatProofCommitTrailers(&parsed, trBuf[..])

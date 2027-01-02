@@ -512,6 +512,19 @@ func buildEusociaTapeFromSession(
     if pSha.len != 64 {
         return b""
     }
+    // Compute HMAC-SHA256 on canonical payload BEFORE mutating dst[canon.len - 1] (canon aliases dst!).
+    let hmacKey = os.env("EUSOCIA_PROVENANCE_KEY") ?? ""
+    var hmacHex: [64]u8
+    var hasHmac = false
+    if hmacKey.len > 0 {
+        var hDig: crypto.Sha256Digest
+        crypto.HmacSha256(hmacKey.bytes(), canon, &mut hDig)
+        if (hex.Encode(hDig.bytes[..], hmacHex[..]) ?? 0usize) != 64 {
+            return b""
+        }
+        hasHmac = true
+    }
+
     var pos = canon.len - 1
     let pfx1 = b",\"payload_sha256\":\""
     if pos + pfx1.len + 66 >= dst.len {
@@ -521,19 +534,14 @@ func buildEusociaTapeFromSession(
     for k in 0..64 { dst[pos] = payloadHex[k]; pos += 1 }
     dst[pos] = 34u8; pos += 1
 
-    let hmacKey = os.env("EUSOCIA_PROVENANCE_KEY") ?? ""
-    if hmacKey.len > 0 {
-        var hDig: crypto.Sha256Digest
-        crypto.HmacSha256(hmacKey.bytes(), canon, &mut hDig)
-        var hHex: [64]u8
-        if (hex.Encode(hDig.bytes[..], hHex[..]) ?? 0usize) == 64 {
-            let pfx2 = b",\"hmac_sha256\":\""
-            if pos + pfx2.len + 66 < dst.len {
-                for k in 0..pfx2.len { dst[pos] = pfx2[k]; pos += 1 }
-                for k in 0..64 { dst[pos] = hHex[k]; pos += 1 }
-                dst[pos] = 34u8; pos += 1
-            }
+    if hasHmac {
+        let pfx2 = b",\"hmac_sha256\":\""
+        if pos + pfx2.len + 66 >= dst.len {
+            return b""
         }
+        for k in 0..pfx2.len { dst[pos] = pfx2[k]; pos += 1 }
+        for k in 0..64 { dst[pos] = hmacHex[k]; pos += 1 }
+        dst[pos] = 34u8; pos += 1
     }
     if pos >= dst.len {
         return b""
@@ -1002,7 +1010,13 @@ func runTaskWithEscalation(cfg: &Config, t: &Task) -> i32 uses /net:rw, /env:ro,
     } else {
         lastRunOutputBuf[0..lastRunOutputLen]
     }
-    let cleanDiag = formatRejectedPreview(rawDiag, prevBuf[..])
+    var cleanDiag = "[redacted: primary failure output matched a secret pattern]"
+    if !containsSecretPattern(rawDiag) {
+        let preview = formatRejectedPreview(rawDiag, prevBuf[..])
+        if !containsSecretPattern(preview.bytes()) {
+            cleanDiag = preview
+        }
+    }
     if ws1.len > 0 {
         cleanupReplayWorkspace(ws1)
     }

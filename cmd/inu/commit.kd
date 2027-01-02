@@ -1073,7 +1073,8 @@ func executeCommitGroup(opts: &CommitOpts, squashSubjects: []u8) -> i32 uses /ne
             return 1
         }
         let pn = stdfs.ReadFileAll(opts.proofFile, proofFileReadBuf[..]) ?? 0usize
-        if pn == 0 || pn >= proofFileReadBuf.len || !parseProofReceiptJson(proofFileReadBuf[0..pn], &mut proofReceiptScratch) || !proofReceiptScratch.ok {
+        let provKey = os.env("EUSOCIA_PROVENANCE_KEY") ?? ""
+        if pn == 0 || pn >= proofFileReadBuf.len || !parseProofReceiptJsonWithKey(proofFileReadBuf[0..pn], provKey.bytes(), &mut proofReceiptScratch) || !proofReceiptScratch.ok {
             eprintln("inu commit: --proof-file is invalid or has ok=false")
             return 1
         }

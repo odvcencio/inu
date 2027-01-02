@@ -1273,7 +1273,11 @@ func containsSecretPattern(data: []u8) -> bool {
     }
     if str.contains(s, "ghp_") || str.contains(s, "gho_") || str.contains(s, "github_pat_") ||
        str.contains(s, "xoxb-") || str.contains(s, "xoxp-") || str.contains(s, "AKIA") ||
-       str.contains(s, "AIzaSy") || str.contains(s, "sk-proj-") || str.contains(s, "sk-ant-") {
+       str.contains(s, "AIzaSy") || str.contains(s, "sk-proj-") || str.contains(s, "sk-ant-") ||
+       str.contains(s, "sk-or-") || str.contains(s, "sk-live-") || str.contains(s, "glpat-") ||
+       str.contains(s, "eyJhbGci") || str.contains(s, "OPENROUTER_API_KEY=") ||
+       str.contains(s, "AWS_SECRET_ACCESS_KEY=") || str.contains(s, "AWS_BEARER_TOKEN_BEDROCK=") ||
+       str.contains(s, "ANTHROPIC_API_KEY=") || str.contains(s, "OPENAI_API_KEY=") {
         return true
     }
     return false
