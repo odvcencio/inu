@@ -726,8 +726,13 @@ func runLiveSuite(model: str, inuBin: str, agentBin: str, verbose: bool) -> i32 
     let proj2 = format(p2Buf[..], "{}/proj2", root) ?? ""
     let proj4 = format(p4Buf[..], "{}/proj4", root) ?? ""
     let origPath = os.env("PATH") ?? "/usr/bin:/bin"
-    let pathEnv = format(pathBuf[..], "PATH=/home/draco/.local/bin:{}", origPath) ?? ""
-    let homeEnv = format(homeBuf[..], "HOME={}", os.env("HOME") ?? root) ?? ""
+    let home = os.env("HOME") ?? root
+    let pathEnv = if home.len > 0 && str.starts_with(home, "/") {
+        format(pathBuf[..], "PATH={}/.local/bin:{}", home, origPath) ?? ""
+    } else {
+        format(pathBuf[..], "PATH={}", origPath) ?? ""
+    }
+    let homeEnv = format(homeBuf[..], "HOME={}", home) ?? ""
     if fs.mkdir_all(stateDir).err != 0 || fs.mkdir_all(proj1).err != 0 || fs.mkdir_all(proj2).err != 0 || fs.mkdir_all(proj4).err != 0 {
         eprintln("FAIL: cannot create test project directories")
         return 1
@@ -998,8 +1003,19 @@ func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /clock:ro, /io/stdin:ro, /i
         return 0
     }
     var model = DEFAULT_MODEL
-    var inuBin = "/home/draco/.local/bin/inu"
-    var agentBin = "/home/draco/.local/bin/agent"
+    var inuDefBuf: [560]u8
+    var agentDefBuf: [560]u8
+    let envHome = os.env("HOME") ?? ""
+    var inuBin = if envHome.len > 0 && str.starts_with(envHome, "/") {
+        format(inuDefBuf[..], "{}/.local/bin/inu", envHome) ?? "/usr/local/bin/inu"
+    } else {
+        "/usr/local/bin/inu"
+    }
+    var agentBin = if envHome.len > 0 && str.starts_with(envHome, "/") {
+        format(agentDefBuf[..], "{}/.local/bin/agent", envHome) ?? "/usr/local/bin/agent"
+    } else {
+        "/usr/local/bin/agent"
+    }
     var prompt = ""
     var tier = "1"
     var warm = false
@@ -1041,6 +1057,10 @@ func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /clock:ro, /io/stdin:ro, /i
         } else if flag == "-p" || flag == "--prompt" {
             prompt = v
         } else if flag == "--tier" {
+            if v != "1" && v != "2" {
+                eprintln("inu-cursor: expected --tier=1 or --tier=2")
+                return 2
+            }
             tier = v
         } else if flag == "--vm-pool-sock" {
             vmPoolSock = v
@@ -1098,7 +1118,11 @@ func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /clock:ro, /io/stdin:ro, /i
         var xdgDefBuf: [560]u8
         let home = os.env("HOME") ?? "/tmp"
         let origPath = os.env("PATH") ?? "/usr/bin:/bin"
-        let pathEnv = format(pathBuf[..], "PATH=/home/draco/.local/bin:{}", origPath) ?? ""
+        let pathEnv = if home.len > 0 && str.starts_with(home, "/") {
+            format(pathBuf[..], "PATH={}/.local/bin:{}", home, origPath) ?? ""
+        } else {
+            format(pathBuf[..], "PATH={}", origPath) ?? ""
+        }
         let homeEnv = format(homeBuf[..], "HOME={}", home) ?? ""
         let stDir = os.env("CELLS_STATE_DIR") ?? (format(stateDefBuf[..], "{}/.cells/workspaces", home) ?? "/tmp/cells-workspaces")
         let xdgDir = os.env("XDG_CACHE_HOME") ?? (format(xdgDefBuf[..], "{}/.cache", home) ?? "/tmp")

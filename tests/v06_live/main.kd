@@ -116,8 +116,13 @@ func setup() -> bool uses /proc:exec, /fs:rw, /env:ro {
     proj = format(projBuf[..], "{}/proj", root) ?? ""
     stateDir = format(stateBuf[..], "{}/state", root) ?? ""
     let origPath = os.env("PATH") ?? "/usr/bin:/bin"
-    pathEnv = format(pathEnvBuf[..], "PATH=/home/draco/.local/bin:{}", origPath) ?? ""
-    homeEnv = format(homeEnvBuf[..], "HOME={}", os.env("HOME") ?? root) ?? ""
+    let home = os.env("HOME") ?? root
+    pathEnv = if home.len > 0 && str.starts_with(home, "/") {
+        format(pathEnvBuf[..], "PATH={}/.local/bin:{}", home, origPath) ?? ""
+    } else {
+        format(pathEnvBuf[..], "PATH={}", origPath) ?? ""
+    }
+    homeEnv = format(homeEnvBuf[..], "HOME={}", home) ?? ""
     stateEnv = format(stateEnvBuf[..], "CELLS_STATE_DIR={}", stateDir) ?? ""
     tmpEnv = format(tmpEnvBuf[..], "TMPDIR={}", root) ?? ""
     xdgEnv = format(xdgEnvBuf[..], "XDG_CACHE_HOME={}/cache", root) ?? ""
