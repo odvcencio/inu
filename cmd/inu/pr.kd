@@ -601,6 +601,98 @@ func stripMarkdownSection(body: []u8, targetLower: str, mut dst: []mut u8) -> us
     return trimmed.len
 }
 
+func appendBytesInto(mut dst: []mut u8, pos: &mut usize, src: []u8) {
+    var p = *pos
+    for i in 0..src.len {
+        if p >= dst.len {
+            break
+        }
+        dst[p] = src[i]
+        p += 1
+    }
+    *pos = p
+}
+
+// Insert a verified `### Proof & Capability Summary` block directly inside the
+// `## Evidence` section (immediately before the next same-or-higher heading,
+// strictly ignoring headings inside fenced code blocks). If no `## Evidence`
+// heading exists, appends a new `## Evidence` section at the end.
+func insertProofEvidenceSection(body: []u8, proofTable: str, mut dst: []mut u8) -> []u8 {
+    let cleanProof = text.TrimAscii(proofTable.bytes())
+    if cleanProof.len == 0 {
+        let n = copyInto(dst, body)
+        return text.TrimAscii(dst[0..n])
+    }
+    var outPos = 0usize
+    var pos = 0usize
+    var inFence = false
+    var fenceChar = 0u8
+    var fenceLen = 0usize
+    var foundEvidence = false
+    var inEvidence = false
+    var evLvl = 0usize
+    var inserted = false
+
+    while pos < body.len {
+        var end = pos
+        while end < body.len && body[end] != 10u8 {
+            end += 1
+        }
+        let line = body[pos..end]
+        let hasNl = end < body.len
+        pos = if hasNl { end + 1 } else { end }
+        let trimmed = text.TrimAscii(line)
+        let isFence = updateFenceState(trimmed, &mut inFence, &mut fenceChar, &mut fenceLen)
+        if !isFence && !inFence {
+            let (lvl, htxt) = parseAtxHeadingLine(trimmed)
+            if lvl > 0 {
+                if inEvidence && lvl <= evLvl {
+                    // Trim trailing whitespace before inserting proof table at end of ## Evidence.
+                    while outPos > 0 && (dst[outPos - 1] == 10u8 || dst[outPos - 1] == 13u8 || dst[outPos - 1] == 32u8 || dst[outPos - 1] == 9u8) {
+                        outPos -= 1
+                    }
+                    appendBytesInto(dst, &mut outPos, b"\n\n")
+                    appendBytesInto(dst, &mut outPos, cleanProof)
+                    appendBytesInto(dst, &mut outPos, b"\n\n")
+                    inserted = true
+                    inEvidence = false
+                } else if !foundEvidence {
+                    var lb: [128]u8
+                    let low = asciiLowerInto(htxt, lb[..])
+                    if low == "evidence" {
+                        foundEvidence = true
+                        inEvidence = true
+                        evLvl = lvl
+                    }
+                }
+            }
+        }
+        appendBytesInto(dst, &mut outPos, line)
+        if hasNl {
+            appendBytesInto(dst, &mut outPos, b"\n")
+        }
+    }
+
+    if !inserted {
+        while outPos > 0 && (dst[outPos - 1] == 10u8 || dst[outPos - 1] == 13u8 || dst[outPos - 1] == 32u8 || dst[outPos - 1] == 9u8) {
+            outPos -= 1
+        }
+        if foundEvidence {
+            if outPos > 0 {
+                appendBytesInto(dst, &mut outPos, b"\n\n")
+            }
+            appendBytesInto(dst, &mut outPos, cleanProof)
+        } else {
+            if outPos > 0 {
+                appendBytesInto(dst, &mut outPos, b"\n\n")
+            }
+            appendBytesInto(dst, &mut outPos, b"## Evidence\n\n")
+            appendBytesInto(dst, &mut outPos, cleanProof)
+        }
+    }
+    return text.TrimAscii(dst[0..outPos])
+}
+
 func applyPrBreakingPolicy(body: []u8, files: []str, policy: str, quiet: bool, mut dst: []mut u8) -> []u8 uses /io/stderr:wo {
     if policy == "keep" {
         let n = copyInto(dst, body)
@@ -1511,18 +1603,9 @@ func prCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, 
         let afterBreak = applyPrBreakingPolicy(genBody.bytes(), changedFiles, opts.breaking, opts.model.minimal, prAfterBreakBuf[..])
         var merged = mergeVerbatimAuthorSections(afterBreak, prBodyFinalBuf[..])
         if proofEvTable.len > 0 {
-            // Append verified Proof & Capability Summary cleanly into ## Evidence.
-            var evMergedLen = copyInto(prMergeBaseBuf[..], merged)
-            var evWb = text.NewStringBuilder(prBodyFinalBuf[..])
-            let _ = evWb.Append(prMergeBaseBuf[0..evMergedLen].as_str())
-            if str.contains(prMergeBaseBuf[0..evMergedLen].as_str(), "\n## Evidence") || str.starts_with(prMergeBaseBuf[0..evMergedLen].as_str(), "## Evidence") {
-                let _ = evWb.Append("\n\n")
-                let _ = evWb.Append(proofEvTable)
-            } else {
-                let _ = evWb.Append("\n\n## Evidence\n\n")
-                let _ = evWb.Append(proofEvTable)
-            }
-            merged = text.TrimAscii(evWb.Bytes())
+            // Insert verified Proof & Capability Summary directly inside ## Evidence (before trailing sections).
+            let evMergedLen = copyInto(prMergeBaseBuf[..], merged)
+            merged = insertProofEvidenceSection(prMergeBaseBuf[0..evMergedLen], proofEvTable, prBodyFinalBuf[..])
         }
         if opts.useTemplate && hasTmpl {
             let (okT, errT) = validateBodyAgainstTemplate(merged)

@@ -142,7 +142,9 @@ func maybeRunMockRole(argc: usize) -> (bool, i32) uses /io/stdin:ro, /io/stdout:
             }
         }
         let prIn = stdinBuf[0..n].as_str()
-        if str.contains(prIn, "feat/proof-demo") {
+        if str.contains(prIn, "feat/proof-demo") && str.contains(prIn, "## Checklist") {
+            println("{\"title\":\"Update budget helper with formal proof\",\"body\":\"## Summary\\nUpdates `budget.kd` on `feat/proof-demo`.\\n\\n## Evidence\\n- Verified `budget.kd`.\\n```md\\n## Fence Heading\\n```\\n\\n## Checklist\\n- [ ] Pure Kuda checks pass\\n\"}")
+        } else if str.contains(prIn, "feat/proof-demo") {
             println("{\"title\":\"Update budget helper with formal proof\",\"body\":\"## Summary\\nUpdates `budget.kd` on `feat/proof-demo`.\\n\"}")
         } else {
             println("{\"title\":\"Add grounded PR feature\",\"body\":\"## Summary\\nAdds `src/app.kd` on `feat/pr-test`.\\n\\n## Testing\\nModel placeholder testing.\\n\"}")
@@ -1110,6 +1112,34 @@ func runOfflineSuite() -> bool uses /proc:exec, /fs:rw, /env:ro, /clock:ro, /io/
     if runInDir(root, prProofGate[..], b"", outBuf[..], &mut n) != 0 || !str.contains(outBuf[0..n].as_str(), "1/1 PROVED") {
         return fail("v08-pr-proof-gate", outBuf[0..n].as_str())
     }
+
+    // 10e-2. With PR template containing trailing `## Checklist` after `## Evidence`, Proof & Capability Summary
+    // MUST be inserted inside `## Evidence` (after fenced block, BEFORE `## Checklist`) and pass `--strict`!
+    var ghDirBuf: [640]u8
+    var ghTmplBuf: [640]u8
+    let _ = mkdirP(format(ghDirBuf[..], "{}/.github", vRepo) ?? "")
+    let ghTmpl = format(ghTmplBuf[..], "{}/.github/PULL_REQUEST_TEMPLATE.md", vRepo) ?? ""
+    let _ = writeFile(ghTmpl, b"## Summary\n\n## Evidence\n\n## Checklist\n- [ ] Pure Kuda checks pass\n")
+    let prProofTmpl = [inuBin, "pr", "-C", vRepo, "--harness", hPrOk, "--head", "feat/proof-demo", "--proof-file", receiptPath, "--egress-tape", egTapePath, "--dry-run", "--strict"]
+    if runInDir(root, prProofTmpl[..], b"", outBuf[..], &mut n) != 0 {
+        return fail("v08-pr-proof-template-placement", outBuf[0..n].as_str())
+    }
+    let prTmplOut = outBuf[0..n].as_str()
+    var posEv = -1i64
+    var posFence = -1i64
+    var posProof = -1i64
+    var posChk = -1i64
+    let tb = prTmplOut.bytes()
+    for bi in 0..tb.len {
+        if posEv < 0 && bi + 11 <= tb.len && tb[bi..bi + 11].as_str() == "## Evidence" { posEv = bi as i64 }
+        if posFence < 0 && bi + 16 <= tb.len && tb[bi..bi + 16].as_str() == "## Fence Heading" { posFence = bi as i64 }
+        if posProof < 0 && bi + 30 <= tb.len && tb[bi..bi + 30].as_str() == "### Proof & Capability Summary" { posProof = bi as i64 }
+        if posChk < 0 && bi + 12 <= tb.len && tb[bi..bi + 12].as_str() == "## Checklist" { posChk = bi as i64 }
+    }
+    if !(posEv >= 0 && posFence > posEv && posProof > posFence && posChk > posProof) {
+        return fail("v08-pr-proof-template-order", prTmplOut)
+    }
+    fs.unlink(ghTmpl)
 
     // 10f. Verifier regressions:
     // (a) Forged proof_summary without schema/payload_sha256 rejected by `inu commit --proof-file`.

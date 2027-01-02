@@ -213,6 +213,28 @@ test "proof receipt round-trip, commit trailers, trailer stripping, and PR evide
     assert(str.contains(ev, "### Proof & Capability Summary"))
     assert(str.contains(ev, "2/2 PROVED (7 invariants)"))
     assert(str.contains(ev, "sha256:aaaa"))
+
+    // insertProofEvidenceSection places Proof & Capability Summary inside ## Evidence before trailing ## Checklist (fence-aware!).
+    var insBuf: [4096]u8
+    let prBodyWithChecklist = b"## Summary\nFixes `math.kd`.\n\n## Evidence\n- Checked unit tests.\n```md\n## Not A Heading Inside Fence\n```\n\n## Checklist\n- [ ] Pure Kuda checks pass\n"
+    let ins1 = insertProofEvidenceSection(prBodyWithChecklist, ev, insBuf[..]).as_str()
+    let idxEv = findLastBytes(ins1.bytes(), b"## Evidence")
+    let idxFence = findLastBytes(ins1.bytes(), b"## Not A Heading Inside Fence")
+    let idxProof = findLastBytes(ins1.bytes(), b"### Proof & Capability Summary")
+    let idxChk = findLastBytes(ins1.bytes(), b"## Checklist")
+    assert(idxEv >= 0 && idxFence > idxEv && idxProof > idxFence && idxChk > idxProof)
+
+    // When ## Evidence is the final section, appends inside ## Evidence cleanly.
+    let prBodyEvLast = b"## Summary\nHi\n\n## Evidence\n- Ran checks\n"
+    let ins2 = insertProofEvidenceSection(prBodyEvLast, ev, insBuf[..]).as_str()
+    assert(findLastBytes(ins2.bytes(), b"### Proof & Capability Summary") > findLastBytes(ins2.bytes(), b"## Evidence"))
+    assert(str.contains(ins2, "- Ran checks"))
+
+    // When ## Evidence is absent, appends a new ## Evidence section.
+    let prBodyNoEv = b"## Summary\nOnly summary\n"
+    let ins3 = insertProofEvidenceSection(prBodyNoEv, ev, insBuf[..]).as_str()
+    assert(findLastBytes(ins3.bytes(), b"## Evidence") > 0)
+    assert(findLastBytes(ins3.bytes(), b"### Proof & Capability Summary") > findLastBytes(ins3.bytes(), b"## Evidence"))
 }
 
 test "parseForkSpecList, cap-policy forwarding, and secret-blocking context-file loader" {
