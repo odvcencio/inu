@@ -23,6 +23,7 @@ struct CommitOpts {
     split: bool,
     splitPlan: str,
     splitApply: bool,
+    output: str,
     squashBase: str,
     force: bool,
     forceWithLease: bool,
@@ -75,6 +76,7 @@ var splitFileItems: [512]str
 var splitDepItems: [256]str
 var splitOrder: [64]usize
 var splitOutBuf: [262144]u8
+var splitFileWriteBuf: [262145]u8
 var splitGroupDigests: [64][72]u8
 var splitGroupDigestLens: [64]usize
 var squashSubjBuf: [65536]u8
@@ -99,8 +101,9 @@ func commitUsage() uses /io/stdout:wo {
           --context-trailer          Append Inu-Change-Digest & Inu-Change-Stats trailers (default: true)
           --no-context-trailer       Omit Inu-Change-Digest & Inu-Change-Stats trailers
           --split                    Preview ordered atomic commit groups as JSON
-          --split-plan FILE          Validate/use an edited split plan JSON for the current index
-          --split-apply              Commit groups in --split-plan sequentially (requires --yes, no --dry-run)
+          -o, --output FILE          With --split: write split plan JSON to FILE
+          --split-plan FILE          Validate/use an edited split plan JSON (with --split: writes FILE if absent)
+          --split-apply [FILE]       Commit groups in split plan sequentially (requires --yes, no --dry-run)
           --squash REF               Squash commits since merge-base with REF into one commit
           --force                    With --squash: allow squashing protected branch (main/master)
           --force-with-lease         With --squash --push: push rewritten branch via --force-with-lease
@@ -119,9 +122,10 @@ func commitUsage() uses /io/stdout:wo {
           --peer IP:PORT             Tailnet IPv4:port peer for --local
           --egress-sock PATH         k8d egress.sock (S_IFSOCK) for --openrouter/--bedrock/--local
           --egress-model-sock PATH   Dedicated egress.sock (S_IFSOCK) for --openrouter/--bedrock/--local
-          --egress-url URL           Upstream LLM URL sent over egress.sock (--local)
+          --egress-url URL           Upstream LLM URL sent over egress.sock (--local/--openrouter/--bedrock)
+          --egress-gateway NAME      Named k8d egress gateway field in egress.sock request envelope
           --harness PATH             Use executable harness reading prompt on stdin
-          --effort, --reasoning LVL  Reasoning effort: low|medium|high|xhigh
+          --effort, --reasoning LVL  Reasoning effort: auto|low|medium|high|xhigh|max
           --timeout-ms N             Model generation timeout in milliseconds (default: 180000)
           --verbose                  Show model timing/token stats and warnings
           --minimal-output, --min    Print commit message and critical errors only
@@ -538,15 +542,57 @@ func dirOfPath(p: str, mut dst: []mut u8) -> str {
     return dst[0..n].as_str()
 }
 
+func isTestFileBase(lowerPath: str) -> bool {
+    let base = pathBaseName(lowerPath)
+    return str.ends_with(base, "_test.kd") || str.ends_with(base, "_test.go") ||
+        str.ends_with(base, "_test.rs") || str.ends_with(base, "_test.py") ||
+        str.starts_with(base, "test_") || str.contains(base, ".test.") ||
+        str.contains(base, ".spec.")
+}
+
+func isRootDocFile(lowerPath: str) -> bool {
+    let base = pathBaseName(lowerPath)
+    if str.ends_with(base, ".md") || str.ends_with(base, ".mdx") ||
+       str.ends_with(base, ".rst") || str.ends_with(base, ".adoc") ||
+       isDocFileName(base) {
+        return true
+    }
+    if str.ends_with(base, ".txt") && base.len > 4 {
+        return isDocFileName(base.bytes()[0..base.len - 4].as_str())
+    }
+    return false
+}
+
+func splitBucketName(p: str, mut dst: []mut u8) -> str {
+    var dBuf: [112]u8
+    let d = dirOfPath(p, dBuf[..])
+    var lb: [512]u8
+    let lp = asciiLowerInto(p, lb[..])
+    if isTestFileBase(lp) && d != "tests" && d != "test" && !pathHasDirSegment(lp, "tests") && !pathHasDirSegment(lp, "test") {
+        let sub = concat(d, ":tests", dst)
+        if sub.len > 0 {
+            return sub
+        }
+    }
+    if d == "." && isRootDocFile(lp) {
+        let sub = concat(d, ":docs", dst)
+        if sub.len > 0 {
+            return sub
+        }
+    }
+    let n = copyInto(dst, d.bytes())
+    return dst[0..n].as_str()
+}
+
 func buildDefaultSplitPlan(files: []str, digest: str, mut outDst: []mut u8) -> []u8 {
-    // Group staged files by directory name (sorted deterministically).
+    // Group staged files by directory, sub-bucketing tests (<dir>:tests) and root docs (.:docs).
     var dirNames: [64][128]u8
     var dirLens: [64]usize
     var dirCount = 0usize
     var tmpDir: [128]u8
 
     for f in files {
-        let d = dirOfPath(f, tmpDir[..])
+        let d = splitBucketName(f, tmpDir[..])
         var found = false
         for i in 0..dirCount {
             if dirNames[i][0..dirLens[i]].as_str() == d {
@@ -560,7 +606,7 @@ func buildDefaultSplitPlan(files: []str, digest: str, mut outDst: []mut u8) -> [
         }
     }
 
-    // Insertion sort group indices deterministically by directory name.
+    // Insertion sort group indices deterministically by bucket name.
     var order: [64]usize
     for i in 0..dirCount {
         order[i] = i
@@ -588,11 +634,27 @@ func buildDefaultSplitPlan(files: []str, digest: str, mut outDst: []mut u8) -> [
         json.Key(&mut w, outDst, b"files")
         json.ArrBegin(&mut w, outDst)
         for f in files {
-            if dirOfPath(f, tmpDir[..]) == gname {
+            if splitBucketName(f, tmpDir[..]) == gname {
                 json.StrVal(&mut w, outDst, f.bytes())
             }
         }
         json.ArrEnd(&mut w, outDst)
+        if str.ends_with(gname, ":tests") && gname.len > 6 {
+            let parent = gname.bytes()[0..gname.len - 6].as_str()
+            var hasParent = false
+            for k in 0..dirCount {
+                if dirNames[k][0..dirLens[k]].as_str() == parent {
+                    hasParent = true
+                    break
+                }
+            }
+            if hasParent {
+                json.Key(&mut w, outDst, b"depends_on")
+                json.ArrBegin(&mut w, outDst)
+                json.StrVal(&mut w, outDst, parent.bytes())
+                json.ArrEnd(&mut w, outDst)
+            }
+        }
         json.ObjEnd(&mut w, outDst)
     }
     json.ArrEnd(&mut w, outDst)
@@ -823,9 +885,17 @@ func pushBranch(repoDir: str, forceWithLease: bool, minimal: bool) -> i32 uses /
 }
 
 func executeCommitGroup(opts: &CommitOpts, squashSubjects: []u8) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, /proc:exec, /rand:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    if opts.push && !opts.dryRun {
+        var brChkBuf: [256]u8
+        if gitCurrentBranch(opts.dir, brChkBuf[..]).len == 0 {
+            eprintln("inu commit: cannot --push from detached HEAD (checkout a branch or omit --push)")
+            return 1
+        }
+    }
     let paths = opts.paths[0..opts.pathsLen]
 
     // Stage positional files first (with --literal-pathspecs and -- to prevent option injection).
+    // Skip paths already staged as deletions via `git rm` (absent on disk & present in cached diff).
     if opts.posFilesLen > 0 {
         var addArgs: [160]str
         addArgs[0] = "--literal-pathspecs"
@@ -833,14 +903,28 @@ func executeCommitGroup(opts: &CommitOpts, squashSubjects: []u8) -> i32 uses /ne
         addArgs[2] = "--"
         var an = 3usize
         for i in 0..opts.posFilesLen {
-            addArgs[an] = opts.posFiles[i]
+            let pf = opts.posFiles[i]
+            var onDisk = fs.exists(pf)
+            if !onDisk && opts.dir.len > 0 {
+                var pfBuf: [640]u8
+                let pfFull = joinFsPath(opts.dir, pf.bytes(), pfBuf[..])
+                if pfFull.len > 0 && fs.exists(pfFull) {
+                    onDisk = true
+                }
+            }
+            if !onDisk && gitIsStagedPath(opts.dir, pf) {
+                continue
+            }
+            addArgs[an] = pf
             an += 1
         }
-        var outN = 0usize
-        let rc = gitRun(opts.dir, addArgs[0..an], b"", gitAuxBuf[..], &mut outN)
-        if rc != 0 {
-            eprintln("inu commit: git add failed: {}", text.TrimAscii(gitAuxBuf[0..outN]).as_str())
-            return rc
+        if an > 3 {
+            var outN = 0usize
+            let rc = gitRun(opts.dir, addArgs[0..an], b"", gitAuxBuf[..], &mut outN)
+            if rc != 0 {
+                eprintln("inu commit: git add failed: {}", text.TrimAscii(gitAuxBuf[0..outN]).as_str())
+                return rc
+            }
         }
     }
 
@@ -901,27 +985,11 @@ func executeCommitGroup(opts: &CommitOpts, squashSubjects: []u8) -> i32 uses /ne
             eprintln("inu commit: staged group changed since split approval")
             return 1
         }
-        var dArgs: [160]str
-        dArgs[0] = "--literal-pathspecs"
-        dArgs[1] = "diff"
-        dArgs[2] = "--cached"
-        dArgs[3] = "--no-ext-diff"
-        dArgs[4] = "--no-color"
-        var dn = 5usize
-        if paths.len > 0 {
-            dArgs[dn] = "--"; dn += 1
-            for p in paths {
-                dArgs[dn] = p; dn += 1
-            }
-        }
-        if gitRun(opts.dir, dArgs[0..dn], b"", gitDiffBuf[..], &mut diffLen) != 0 {
-            eprintln("inu commit: failed reading staged diff")
-            return 1
-        }
-        if gitHasUnmergedOrConflicts(opts.dir, gitDiffBuf[0..diffLen]) {
+        if meta.hasConflicts || gitHasUnmergedIndex(opts.dir) {
             eprintln("inu commit: refusing commit — unresolved merge conflicts detected in index or diff")
             return 1
         }
+        diffLen = gatherBudgetedCommitDiff(opts.dir, stagedFiles, 120000usize, gitDiffBuf[..])
         if !opts.allowMixed && !opts.model.minimal && hasMixedSourceAndGenerated(stagedFiles) {
             eprintln("inu commit: warning: generated/lock files are staged alongside source files (pass --allow-mixed to silence)")
         }
@@ -1119,8 +1187,18 @@ func runCommitSplit(opts: &CommitOpts) -> i32 uses /net:rw, /env:ro, /io/stdin:r
     if opts.squashBase.len > 0 || opts.exclusive || opts.pathsLen > 0 || opts.posFilesLen > 0 {
         return failUsage("--split/--split-plan/--split-apply cannot be combined with --paths, files, --exclusive, or --squash")
     }
+    if opts.splitApply && opts.output.len > 0 {
+        return failUsage("--output/-o cannot be combined with --split-apply")
+    }
     if opts.splitApply && (!opts.yes || opts.dryRun || opts.splitPlan.len == 0) {
-        return failUsage("--split-apply requires --split-plan FILE and --yes without --dry-run")
+        return failUsage("--split-apply requires a split plan FILE (--split-plan FILE or --split-apply FILE) and --yes without --dry-run")
+    }
+    if opts.splitApply && opts.push && !opts.dryRun {
+        var brChkBuf: [256]u8
+        if gitCurrentBranch(opts.dir, brChkBuf[..]).len == 0 {
+            eprintln("inu commit: cannot --push from detached HEAD (checkout a branch or omit --push)")
+            return 1
+        }
     }
     var noPaths: [0]str
     var noEnv: [0]str
@@ -1138,7 +1216,8 @@ func runCommitSplit(opts: &CommitOpts) -> i32 uses /net:rw, /env:ro, /io/stdin:r
     let fullDigest = fullMeta.digest[0..fullMeta.digestLen].as_str()
 
     var planData = b""
-    if opts.splitPlan.len > 0 {
+    var writePlanTo = opts.output
+    if opts.splitPlan.len > 0 && (opts.splitApply || !opts.split || fs.exists(opts.splitPlan)) {
         let mode = fs.mode(opts.splitPlan) ?? 0usize
         if !fs.exists(opts.splitPlan) || (mode & MODE_TYPE_MASK) != MODE_REG {
             return failUsage("--split-plan file not found")
@@ -1154,6 +1233,9 @@ func runCommitSplit(opts: &CommitOpts) -> i32 uses /net:rw, /env:ro, /io/stdin:r
             eprintln("inu commit: failed building split plan")
             return 1
         }
+        if opts.split && opts.splitPlan.len > 0 && writePlanTo.len == 0 {
+            writePlanTo = opts.splitPlan
+        }
     }
 
     let (okPlan, groupCount, errMsg) = parseAndValidateSplitPlan(planData, fullDigest, staged)
@@ -1163,6 +1245,22 @@ func runCommitSplit(opts: &CommitOpts) -> i32 uses /net:rw, /env:ro, /io/stdin:r
     }
 
     if !opts.splitApply {
+        if writePlanTo.len > 0 {
+            let fl = copyInto(splitFileWriteBuf[..], planData)
+            if fl + 1 > splitFileWriteBuf.len {
+                eprintln("inu commit: split plan too large to write")
+                return 1
+            }
+            splitFileWriteBuf[fl] = 10u8
+            let wn = fs.write_file(writePlanTo, splitFileWriteBuf[0..fl + 1]) ?? 0usize
+            if wn != fl + 1 {
+                eprintln("inu commit: cannot write split plan to {}", writePlanTo)
+                return 1
+            }
+            if !opts.model.minimal {
+                eprintln("inu commit: wrote split plan to {} (apply with: inu commit --split-apply {} --yes)", writePlanTo, writePlanTo)
+            }
+        }
         println("{}", planData.as_str())
         return 0
     }
@@ -1344,7 +1442,14 @@ func commitCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:
             if flag == "--no-context-trailer" { opts.contextTrailer = false; continue }
             if flag == "--exclusive" { opts.exclusive = true; continue }
             if flag == "--split" { opts.split = true; continue }
-            if flag == "--split-apply" { opts.splitApply = true; continue }
+            if flag == "--split-apply" {
+                opts.splitApply = true
+                if i < argc && !str.starts_with(os.argv(i), "-") && opts.splitPlan.len == 0 {
+                    opts.splitPlan = os.argv(i)
+                    i += 1
+                }
+                continue
+            }
             if flag == "--force" { opts.force = true; continue }
             if flag == "--force-with-lease" { opts.forceWithLease = true; continue }
             if flag == "--strict" { opts.strict = true; continue }
@@ -1367,6 +1472,9 @@ func commitCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:
                             existsInDir = true
                         }
                     }
+                    if !existsInDir && gitIsStagedPath(opts.dir, nextArg) {
+                        existsInDir = true
+                    }
                     if !existsInDir {
                         opts.model.model = nextArg
                         i += 1
@@ -1385,6 +1493,17 @@ func commitCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:
                 if eqVal == "true" { opts.contextTrailer = true; continue }
                 if eqVal == "false" { opts.contextTrailer = false; continue }
                 return failUsage("expected --context-trailer=true or --context-trailer=false")
+            }
+            if flag == "--split-apply" {
+                if eqVal.len == 0 {
+                    return failUsage("empty option value for --split-apply")
+                }
+                if opts.splitPlan.len > 0 && opts.splitPlan != eqVal {
+                    return failUsage("conflicting --split-plan and --split-apply files")
+                }
+                opts.splitApply = true
+                opts.splitPlan = eqVal
+                continue
             }
         }
         var v = eqVal
@@ -1413,6 +1532,8 @@ func commitCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:
             opts.breaking = v
         } else if flag == "--split-plan" {
             opts.splitPlan = v
+        } else if flag == "-o" || flag == "--output" {
+            opts.output = v
         } else if flag == "--squash" {
             if !validGitRefArg(v) {
                 return failUsage("invalid --squash ref (must not start with '-' or contain whitespace)")
@@ -1468,8 +1589,8 @@ func commitCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:
             }
             opts.model.peer = v
         } else if flag == "--effort" || flag == "--reasoning" {
-            if v != "auto" && v != "low" && v != "medium" && v != "high" && v != "xhigh" {
-                return failUsage("expected low, medium, high, or xhigh for --effort")
+            if v != "auto" && v != "low" && v != "medium" && v != "high" && v != "xhigh" && v != "max" {
+                return failUsage("expected auto, low, medium, high, xhigh, or max for --effort")
             }
             opts.model.effort = v
         } else if flag == "--egress-sock" {
@@ -1478,6 +1599,11 @@ func commitCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:
             opts.model.egressModelSock = v
         } else if flag == "--egress-url" {
             opts.model.egressUrl = v
+        } else if flag == "--egress-gateway" {
+            if !validEgressGateway(v) {
+                return failUsage("invalid --egress-gateway (1..64 bytes of [a-zA-Z0-9._-])")
+            }
+            opts.model.egressGateway = v
         } else if flag == "--timeout-ms" {
             let k = json.ReadU64(v.bytes()) ?? 0u64
             if !digitsOnly(v) || k == 0 || k > 3600000 {
@@ -1523,18 +1649,31 @@ func commitCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:
     if opts.model.backend == "--harness" && opts.model.harness.len == 0 {
         opts.model.harness = os.env("INU_HARNESS") ?? ""
     }
+    if opts.model.backend == "--local" && !validModel(opts.model.model) {
+        return failUsage("--backend local requires --model MODEL (or use --local MODEL)")
+    }
+    if opts.model.model.len > 0 && opts.model.backend != "--harness" && !validModelForBackend(opts.model.backend, opts.model.model) {
+        return failUsage("invalid model slug for selected backend")
+    }
     if opts.model.egressSock.len > 0 && !validUnixSocket(opts.model.egressSock) {
         return failUsage("--egress-sock must be an existing Unix domain socket (S_IFSOCK)")
     }
     if opts.model.egressModelSock.len > 0 && !validUnixSocket(opts.model.egressModelSock) {
         return failUsage("--egress-model-sock must be an existing Unix domain socket (S_IFSOCK)")
     }
+    if opts.model.egressGateway.len > 0 && opts.model.egressSock.len == 0 && opts.model.egressModelSock.len == 0 {
+        return failUsage("--egress-gateway requires --egress-model-sock or --egress-sock")
+    }
     if opts.model.egressUrl.len > 0 {
-        if !validEgressUrl(opts.model.egressUrl) || opts.model.backend != "--local" || (opts.model.egressSock.len == 0 && opts.model.egressModelSock.len == 0) || opts.model.peer.len > 0 {
-            return failUsage("--egress-url requires --local MODEL and --egress-model-sock/--egress-sock (without --peer)")
+        let egOkBackend = opts.model.backend == "--local" || opts.model.backend == "--openrouter" || opts.model.backend == "--bedrock"
+        if !validEgressUrl(opts.model.egressUrl) || !egOkBackend || (opts.model.egressSock.len == 0 && opts.model.egressModelSock.len == 0) || opts.model.peer.len > 0 {
+            return failUsage("--egress-url requires --local/--openrouter/--bedrock and --egress-model-sock/--egress-sock (without --peer)")
         }
     } else if opts.model.egressModelSock.len > 0 && opts.model.backend != "--openrouter" && opts.model.backend != "--bedrock" {
         return failUsage("--egress-model-sock requires --openrouter, --bedrock, or --local MODEL with --egress-url")
+    }
+    if opts.output.len > 0 && !opts.split && opts.splitPlan.len == 0 {
+        return failUsage("-o/--output is only valid with --split")
     }
 
     if opts.split || opts.splitPlan.len > 0 || opts.splitApply {

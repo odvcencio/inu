@@ -136,7 +136,27 @@ func loopTask(cfg: &Config, t: &Task, c: &Cell) -> i32 uses /net:rw, /env:ro, /i
             }
         }
         var args: [24]str
-        let count = action(response[0..responseLen], args[..])
+        var count = action(response[0..responseLen], args[..])
+        if count < 0 && count != -2 && count != -3 && isHostLlmBackend(cfg.backend) {
+            if cfg.progress {
+                var prevBuf: [192]u8
+                eprintln("inu: rejected reply preview: {}", formatRejectedPreview(response[0..responseLen], prevBuf[..]))
+            }
+            if cfg.backend != "--local" || cfg.egressUrl.len > 0 {
+                if cfg.progress {
+                    eprintln("inu: {} retrying once with JSON format reminder", c.name)
+                }
+                let retryHint = "\nFORMAT CORRECTION: Your previous reply was rejected because it was not a single valid JSON action object. Reply ONLY with one raw JSON object (no prose, no markdown fences): {\"argv\":[\"/bin/...\"]} or {\"final\":\"...\"}."
+                if !hostLlmDecisionWithHint(cfg, c.name, payload, retryHint) {
+                    return result(t, c.name, 125, b"inu: chat request failed or returned an incomplete or ambiguous decision. Resume the session to retry\n", cfg.report)
+                }
+                count = action(response[0..responseLen], args[..])
+                if count < 0 && count != -2 && count != -3 && cfg.progress {
+                    var prevBuf2: [192]u8
+                    eprintln("inu: rejected retry preview: {}", formatRejectedPreview(response[0..responseLen], prevBuf2[..]))
+                }
+            }
+        }
         if count == -2 && cfg.coordinator.len > 0 {
             if !saveMessage("ask", args[0]) || coordinate(cfg, t, c, "ask", args[0], 0) != 1 {
                 return result(t, c.name, 125, b"inu: coordinator did not answer worker question", cfg.report)

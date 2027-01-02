@@ -37,6 +37,7 @@ struct Config {
     egressSock: str,
     egressModelSock: str,
     egressUrl: str,
+    egressGateway: str,
     awsRegion: str,
     awsProfile: str,
     replayTarget: str,
@@ -89,7 +90,8 @@ func usage() uses /io/stdout:wo {
         --factotum-sock PATH forwards a validated Unix domain socket to cells ws run.
         --egress-sock PATH forwards a validated Unix domain socket to cells ws run.
         --egress-model-sock PATH routes --local/--openrouter/--bedrock LLM calls over k8d egress.sock.
-        --egress-url URL sets the upstream LLM endpoint sent over --egress-model-sock or --egress-sock (--local).
+        --egress-url URL sets the upstream LLM endpoint sent over --egress-model-sock or --egress-sock (--local/--openrouter/--bedrock).
+        --egress-gateway NAME sets the named k8d gateway field in egress.sock request envelopes.
         --local uses chat completions on 127.0.0.1 (INU_PORT, default 11434) unless --egress-url is set.
         --openrouter [MODEL] calls OpenRouter over native HTTPS (OPENROUTER_API_KEY) or egress.sock.
         --bedrock [MODEL] calls AWS Bedrock Converse over native HTTPS (SigV4 / Bearer) or egress.sock.
@@ -101,7 +103,7 @@ func usage() uses /io/stdout:wo {
         --backend NAME selects cursor|openrouter|bedrock|codex|claude|claude-code|local|harness.
         --coordinator PATH calls a trusted host program with worker events.
         --peer IP:PORT sends --local requests to an explicit tailnet IPv4 peer.
-        --reasoning, --effort auto|low|medium|high|xhigh sets model reasoning effort.
+        --reasoning, --effort auto|low|medium|high|xhigh|max sets model reasoning effort.
         Auto uses medium for planning, review and failed commands.
         --harness accepts an executable that reads a prompt on stdin.
         --model accepts a JSON decision adapter for the native tool loop.
@@ -228,14 +230,17 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
             return 0
         }
         if arg == "--version" {
-            println("inu 0.7.0")
+            println("inu 0.7.1")
             return 0
         }
         if arg == "doctor" {
             return doctor()
         }
         if arg == "info" {
-            println("inu 0.7.0   Cells tier 1|2   network none   tool budget off   session deadline off")
+            let envB = os.env("INU_BACKEND") ?? ""
+            let defBackend = if envB.len > 0 { envB } else { "cursor" }
+            println("inu 0.7.1   Cells tier 1|2   network none   tool budget off   session deadline off")
+            println("default commit/pr backend {} (cursor={}, openrouter={}, bedrock={})", defBackend, defaultCursorModel(), defaultOpenRouterModel(), defaultBedrockModel())
             println("session root {}", stateDir())
             return 0
         }
@@ -371,6 +376,11 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
             cfg.egressModelSock = v
         } else if flag == "--egress-url" && cfg.mode != "assign" && cfg.egressUrl.len == 0 {
             cfg.egressUrl = v
+        } else if flag == "--egress-gateway" && cfg.mode != "assign" && cfg.egressGateway.len == 0 {
+            if !validEgressGateway(v) {
+                return failUsage("invalid --egress-gateway (1..64 bytes of [a-zA-Z0-9._-])")
+            }
+            cfg.egressGateway = v
         } else if flag == "--from-step" && cfg.mode == "replay" && !cfg.hasFromStep {
             let k = json.ReadU64(v.bytes()) ?? 0u64
             if !digitsOnly(v) || (k == 0 && v != "0") {
@@ -396,8 +406,8 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
             }
             cfg.verification = v
         } else if (flag == "--reasoning" || flag == "--effort") && cfg.effort.len == 0 && cfg.mode != "assign" {
-            if v != "auto" && v != "low" && v != "medium" && v != "high" && v != "xhigh" {
-                return failUsage("expected auto, low, medium, high or xhigh for --reasoning/--effort")
+            if v != "auto" && v != "low" && v != "medium" && v != "high" && v != "xhigh" && v != "max" {
+                return failUsage("expected auto, low, medium, high, xhigh or max for --reasoning/--effort")
             }
             cfg.effort = v
         } else if (flag == "--aws-region" || flag == "--bedrock-region") && cfg.awsRegion.len == 0 && cfg.mode != "assign" {
@@ -495,12 +505,15 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
     if cfg.egressModelSock.len > 0 && !validUnixSocket(cfg.egressModelSock) {
         return failUsage("--egress-model-sock must be an existing Unix domain socket (S_IFSOCK)")
     }
+    if cfg.egressGateway.len > 0 && cfg.egressModelSock.len == 0 && cfg.egressSock.len == 0 {
+        return failUsage("--egress-gateway requires --egress-model-sock or --egress-sock")
+    }
     if cfg.egressUrl.len > 0 {
         if !validEgressUrl(cfg.egressUrl) {
             return failUsage("--egress-url must be a valid http:// or https:// URL")
         }
-        if cfg.backend != "--local" {
-            return failUsage("--egress-url requires --local MODEL")
+        if cfg.backend != "--local" && cfg.backend != "--openrouter" && cfg.backend != "--bedrock" {
+            return failUsage("--egress-url requires --local, --openrouter, or --bedrock")
         }
         if cfg.egressModelSock.len == 0 && cfg.egressSock.len == 0 {
             return failUsage("--egress-url requires --egress-model-sock or --egress-sock")
@@ -517,7 +530,7 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
             return failUsage("--override-prompt requires --from-step N")
         }
         if !cfg.hasFromStep {
-            if backendSet || cfg.backend.len > 0 || cfg.driver.len > 0 || cfg.coordinator.len > 0 || cfg.verification.len > 0 || cfg.effort.len > 0 || cfg.peer.len > 0 || cfg.egressUrl.len > 0 || cfg.egressModelSock.len > 0 || cfg.trace {
+            if backendSet || cfg.backend.len > 0 || cfg.driver.len > 0 || cfg.coordinator.len > 0 || cfg.verification.len > 0 || cfg.effort.len > 0 || cfg.peer.len > 0 || cfg.egressUrl.len > 0 || cfg.egressModelSock.len > 0 || cfg.egressGateway.len > 0 || cfg.trace {
                 return failUsage("offline replay makes zero LLM calls; pass --from-step N to fork to a live backend")
             }
             return replayCommand(&cfg)

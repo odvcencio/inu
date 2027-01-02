@@ -13,11 +13,11 @@ import (
 )
 
 const (
-    DEFAULT_OPENROUTER_MODEL: str = "anthropic/claude-sonnet-4"
+    DEFAULT_OPENROUTER_MODEL: str = "anthropic/claude-sonnet-5.6"
     DEFAULT_OPENROUTER_URL: str = "https://openrouter.ai/api/v1/chat/completions"
     DEFAULT_OPENROUTER_REFERER: str = "https://github.com/odvcencio/inu"
     DEFAULT_OPENROUTER_TITLE: str = "inu"
-    DEFAULT_BEDROCK_MODEL: str = "us.anthropic.claude-sonnet-4-20250514-v1:0"
+    DEFAULT_BEDROCK_MODEL: str = "us.anthropic.claude-sonnet-5-6"
     DEFAULT_AWS_REGION: str = "us-east-1"
 )
 
@@ -38,6 +38,12 @@ var provSigCanonBuf: [8192]u8
 var provSigPathBuf: [2048]u8
 var provSigEncBuf: [1024]u8
 var provTextConcatBuf: [131072]u8
+var provHintPromptBuf: [5120]u8
+var rmDirStack: [64][640]u8
+var rmDirLens: [64]usize
+var rmOrderStack: [64][640]u8
+var rmOrderLens: [64]usize
+var rmListBuf: [16384]u8
 
 // ── Shared Backend Predicates & Validation ───────────────────────────────────
 
@@ -161,6 +167,91 @@ func validAwsProfile(s: str) -> bool {
     return true
 }
 
+func validEgressGateway(s: str) -> bool {
+    if s.len == 0 || s.len > 64 {
+        return false
+    }
+    for c in s.bytes() {
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+            (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95
+        if !ok {
+            return false
+        }
+    }
+    return true
+}
+
+// Safely and iteratively remove a private temporary directory tree without
+// following symlinks (prevents leftover /tmp/inu* dirs if a CLI writes .cache/).
+func rmDirRecursive(root: str) uses /fs:rw {
+    if root.len < 2 || root == "/" || !fs.exists(root) {
+        return
+    }
+    var linkChk: [64]u8
+    if fs.readlink(root, linkChk[..]).err == 0 {
+        fs.unlink(root)
+        return
+    }
+    let rm = fs.mode(root) ?? 0usize
+    if (rm & MODE_TYPE_MASK) != MODE_DIR {
+        fs.unlink(root)
+        return
+    }
+    var sp = 1usize
+    var ordLen = 0usize
+    rmDirLens[0] = copyInto(rmDirStack[0][..], root.bytes())
+    var childBuf: [768]u8
+    while sp > 0 {
+        sp -= 1
+        let dLen = rmDirLens[sp]
+        var curBuf: [640]u8
+        let curLen = copyInto(curBuf[..], rmDirStack[sp][0..dLen])
+        let curPath = curBuf[0..curLen].as_str()
+        if ordLen < 64 {
+            rmOrderLens[ordLen] = copyInto(rmOrderStack[ordLen][..], curPath.bytes())
+            ordLen += 1
+        }
+        let lr = fs.list(curPath, rmListBuf[..])
+        if lr.err != 0 {
+            continue
+        }
+        var it: stdfs.DirIter
+        stdfs.DirStart(&mut it, rmListBuf[0..lr.val])
+        while true {
+            let ent = stdfs.DirNext(&mut it) ?? stdfs.DirEntry.{  }
+            if ent.name.len == 0 {
+                break
+            }
+            let name = ent.name.as_str()
+            if name == "." || name == ".." {
+                continue
+            }
+            let child = joinFsPath(curPath, ent.name, childBuf[..])
+            if child.len == 0 {
+                continue
+            }
+            if fs.readlink(child, linkChk[..]).err == 0 {
+                fs.unlink(child)
+                continue
+            }
+            let cm = fs.mode(child) ?? 0usize
+            if (cm & MODE_TYPE_MASK) == MODE_DIR {
+                if sp < 64 && child.len <= 640 {
+                    rmDirLens[sp] = copyInto(rmDirStack[sp][..], child.bytes())
+                    sp += 1
+                }
+            } else {
+                fs.unlink(child)
+            }
+        }
+    }
+    var idx = ordLen
+    while idx > 0 {
+        idx -= 1
+        let _ = fs.rmdir(rmOrderStack[idx][0..rmOrderLens[idx]].as_str())
+    }
+}
+
 func validModelForBackend(backend: str, model: str) -> bool {
     if backend == "--cursor" { return validCursorModelSlug(model) }
     if backend == "--openrouter" { return validOpenRouterModel(model) }
@@ -246,8 +337,9 @@ func defaultClaudeModel() -> str uses /env:ro {
 
 // ── Shared HTTP / HTTPS / Egress Transport ───────────────────────────────────
 
-func buildProviderEgressEnvelope(
+func buildProviderEgressEnvelopeWithGateway(
     targetUrl: str,
+    gateway: str,
     referer: str,
     title: str,
     body: []u8,
@@ -260,6 +352,9 @@ func buildProviderEgressEnvelope(
     json.ObjBegin(&mut w, dst)
     field(&mut w, dst, "method", "POST")
     field(&mut w, dst, "url", targetUrl)
+    if gateway.len > 0 {
+        field(&mut w, dst, "gateway", gateway)
+    }
     json.Key(&mut w, dst, b"headers")
     json.ObjBegin(&mut w, dst)
     field(&mut w, dst, "Content-Type", "application/json")
@@ -281,6 +376,16 @@ func buildProviderEgressEnvelope(
     }
     dst[encoded.len] = 10u8
     return dst[0..encoded.len + 1]
+}
+
+func buildProviderEgressEnvelope(
+    targetUrl: str,
+    referer: str,
+    title: str,
+    body: []u8,
+    mut dst: []mut u8,
+) -> []u8 {
+    return buildProviderEgressEnvelopeWithGateway(targetUrl, "", referer, title, body, dst)
 }
 
 // Compute the exact wire Host header sent by std.https.Do or loopback std.http.Do.
@@ -412,10 +517,11 @@ func buildOpenRouterRequestBody(
     field(&mut w, dst, "model", model)
     json.Key(&mut w, dst, b"stream")
     json.BoolVal(&mut w, dst, false)
-    if effort == "low" || effort == "medium" || effort == "high" || effort == "xhigh" {
+    if effort == "low" || effort == "medium" || effort == "high" || effort == "xhigh" || effort == "max" {
+        let mapped = if effort == "max" { "xhigh" } else { effort }
         json.Key(&mut w, dst, b"reasoning")
         json.ObjBegin(&mut w, dst)
-        field(&mut w, dst, "effort", effort)
+        field(&mut w, dst, "effort", mapped)
         json.ObjEnd(&mut w, dst)
     }
     json.Key(&mut w, dst, b"messages")
@@ -491,9 +597,14 @@ func callOpenRouter(
         eprintln("inu: invalid OpenRouter model '{}'", model)
         return b""
     }
+    let egressSock = if cfg.egressModelSock.len > 0 { cfg.egressModelSock } else { cfg.egressSock }
     let baseEnv1 = os.env("INU_OPENROUTER_BASE_URL") ?? ""
     let baseOverride = if baseEnv1.len > 0 { baseEnv1 } else { os.env("OPENROUTER_BASE_URL") ?? "" }
-    let endpoint = buildOpenRouterEndpoint(baseOverride, provUrlBuf[..])
+    let endpoint = if egressSock.len > 0 && cfg.egressUrl.len > 0 {
+        cfg.egressUrl
+    } else {
+        buildOpenRouterEndpoint(baseOverride, provUrlBuf[..])
+    }
     if endpoint.len == 0 {
         eprintln("inu: invalid OpenRouter base URL (require https:// or loopback http://)")
         return b""
@@ -513,13 +624,12 @@ func callOpenRouter(
         return b""
     }
 
-    let egressSock = if cfg.egressModelSock.len > 0 { cfg.egressModelSock } else { cfg.egressSock }
     var status = 0i32
     var replyBody = b""
     let startNs = clock.mono_ns()
 
     if egressSock.len > 0 {
-        let envLine = buildProviderEgressEnvelope(endpoint, referer, title, body, provEgressBuf[..])
+        let envLine = buildProviderEgressEnvelopeWithGateway(endpoint, cfg.egressGateway, referer, title, body, provEgressBuf[..])
         if envLine.len == 0 {
             eprintln("inu: OpenRouter egress request exceeds wire buffer")
             return b""
@@ -1089,9 +1199,14 @@ func callBedrock(
         eprintln("inu: invalid AWS region '{}'", region)
         return b""
     }
+    let egressSock = if cfg.egressModelSock.len > 0 { cfg.egressModelSock } else { cfg.egressSock }
     let ep1 = os.env("INU_BEDROCK_ENDPOINT") ?? ""
     let epOverride = if ep1.len > 0 { ep1 } else { os.env("AWS_ENDPOINT_URL_BEDROCK_RUNTIME") ?? "" }
-    let endpoint = buildBedrockEndpoint(epOverride, region, model, provUrlBuf[..])
+    let endpoint = if egressSock.len > 0 && cfg.egressUrl.len > 0 {
+        cfg.egressUrl
+    } else {
+        buildBedrockEndpoint(epOverride, region, model, provUrlBuf[..])
+    }
     if endpoint.len == 0 {
         eprintln("inu: invalid Bedrock endpoint URL (require https:// or loopback http://)")
         return b""
@@ -1103,13 +1218,12 @@ func callBedrock(
         return b""
     }
 
-    let egressSock = if cfg.egressModelSock.len > 0 { cfg.egressModelSock } else { cfg.egressSock }
     var status = 0i32
     var replyBody = b""
     let startNs = clock.mono_ns()
 
     if egressSock.len > 0 {
-        let envLine = buildProviderEgressEnvelope(endpoint, "", "", body, provEgressBuf[..])
+        let envLine = buildProviderEgressEnvelopeWithGateway(endpoint, cfg.egressGateway, "", "", body, provEgressBuf[..])
         if envLine.len == 0 {
             eprintln("inu: Bedrock egress request exceeds wire buffer")
             return b""
@@ -1320,7 +1434,7 @@ func callCodexCli(
         return b""
     }
     let effort = cfg.effort
-    if effort.len > 0 && effort != "auto" && effort != "low" && effort != "medium" && effort != "high" && effort != "xhigh" {
+    if effort.len > 0 && effort != "auto" && effort != "low" && effort != "medium" && effort != "high" && effort != "xhigh" && effort != "max" {
         eprintln("inu: invalid Codex reasoning effort '{}'", effort)
         return b""
     }
@@ -1335,7 +1449,7 @@ func callCodexCli(
     }
     let _ = fs.chmod(emptyWs, 0o700)
     defer {
-        let _ = fs.rmdir(emptyWs)
+        rmDirRecursive(emptyWs)
     }
 
     var outDirBuf: [512]u8
@@ -1346,7 +1460,7 @@ func callCodexCli(
     }
     let _ = fs.chmod(outDir, 0o700)
     defer {
-        let _ = fs.rmdir(outDir)
+        rmDirRecursive(outDir)
     }
     var outFileBuf: [576]u8
     let outFile = concat(outDir, "/last-message.txt", outFileBuf[..])
@@ -1383,8 +1497,9 @@ func callCodexCli(
         argv[an] = "-m"; an += 1
         argv[an] = model; an += 1
     }
-    if effort == "low" || effort == "medium" || effort == "high" || effort == "xhigh" {
-        let effKv = concat("model_reasoning_effort=", effort, effArgBuf[..])
+    if effort == "low" || effort == "medium" || effort == "high" || effort == "xhigh" || effort == "max" {
+        let mapped = if effort == "max" { "xhigh" } else { effort }
+        let effKv = concat("model_reasoning_effort=", mapped, effArgBuf[..])
         argv[an] = "-c"; an += 1
         argv[an] = effKv; an += 1
     }
@@ -1568,7 +1683,7 @@ func callClaudeCli(
     }
     let _ = fs.chmod(emptyWs, 0o700)
     defer {
-        let _ = fs.rmdir(emptyWs)
+        rmDirRecursive(emptyWs)
     }
 
     var pb = text.NewStringBuilder(provCliPromptBuf[..])
@@ -1628,15 +1743,243 @@ func callClaudeCli(
     return parsed
 }
 
-// ── Native Agent Loop Adapter for Host LLM Backends ──────────────────────────
+// ── Backend Preflight & Native Agent Loop Adapter ────────────────────────────
+
+// Fail fast BEFORE creating any Cells workspace if the selected host LLM backend
+// lacks required credentials or CLI binary (prevents orphan workspaces).
+func preflightBackend(cfg: &Config) -> bool uses /env:ro, /fs:ro, /proc:exec, /io/stderr:wo {
+    let hasEgress = cfg.egressModelSock.len > 0 || cfg.egressSock.len > 0
+    if cfg.backend == "--openrouter" {
+        if !hasEgress {
+            let apiKey = os.env("OPENROUTER_API_KEY") ?? ""
+            if !validHeaderVal(apiKey) {
+                eprintln("inu: OPENROUTER_API_KEY is missing or invalid")
+                return false
+            }
+            let baseEnv1 = os.env("INU_OPENROUTER_BASE_URL") ?? ""
+            let baseOverride = if baseEnv1.len > 0 { baseEnv1 } else { os.env("OPENROUTER_BASE_URL") ?? "" }
+            if baseOverride.len > 0 && buildOpenRouterEndpoint(baseOverride, provUrlBuf[..]).len == 0 {
+                eprintln("inu: invalid OpenRouter base URL (require https:// or loopback http://)")
+                return false
+            }
+        }
+        return true
+    }
+    if cfg.backend == "--bedrock" {
+        if !hasEgress {
+            let bearer = os.env("AWS_BEARER_TOKEN_BEDROCK") ?? ""
+            if bearer.len > 0 {
+                if !validHeaderVal(bearer) {
+                    eprintln("inu: AWS_BEARER_TOKEN_BEDROCK contains invalid header bytes")
+                    return false
+                }
+            } else {
+                let profile = resolveAwsProfile(cfg.awsProfile)
+                if !validAwsProfile(profile) {
+                    eprintln("inu: invalid AWS profile name")
+                    return false
+                }
+                var creds: AwsCreds
+                let ok = resolveAwsCredentials(profile, &mut creds) && creds.valid
+                for i in 0..creds.secretKey.len { creds.secretKey[i] = 0u8 }
+                for i in 0..creds.sessionToken.len { creds.sessionToken[i] = 0u8 }
+                if !ok {
+                    eprintln("inu: AWS credentials not found (set AWS_BEARER_TOKEN_BEDROCK, AWS_ACCESS_KEY_ID+AWS_SECRET_ACCESS_KEY, or ~/.aws/credentials)")
+                    return false
+                }
+            }
+        }
+        return true
+    }
+    if cfg.backend == "--cursor" {
+        var binBuf: [512]u8
+        if resolveCursorBin(binBuf[..]).len == 0 {
+            eprintln("inu: Cursor CLI 'agent' not found (install from https://cursor.com/install or set INU_CURSOR_BIN)")
+            return false
+        }
+        return true
+    }
+    if cfg.backend == "--codex" {
+        var binBuf: [512]u8
+        if resolveCodexBin(binBuf[..]).len == 0 {
+            eprintln("inu: Codex CLI 'codex' not found (install codex or set INU_CODEX_BIN)")
+            return false
+        }
+        return true
+    }
+    if cfg.backend == "--claude" {
+        var binBuf: [512]u8
+        if resolveClaudeBin(binBuf[..]).len == 0 {
+            eprintln("inu: Claude Code CLI 'claude' not found (install claude or set INU_CLAUDE_BIN)")
+            return false
+        }
+        return true
+    }
+    return true
+}
+
+func isCompleteJsonObj(cand: []u8) -> bool {
+    let itOpt = json.NewObjIter(cand)
+    if itOpt.err != 0 {
+        return false
+    }
+    var it = itOpt ?? json.ObjIter.{  }
+    if it.data.len == 0 {
+        return false
+    }
+    var entries = 0usize
+    while it.pos < it.data.len {
+        let e = it.Next() ?? json.JsonEntry.{  }
+        if e.key.len == 0 || e.value.len == 0 {
+            return false
+        }
+        entries += 1
+    }
+    return entries > 0 && it.pos == cand.len
+}
+
+func isSingleActionJsonObj(cand: []u8) -> bool {
+    let itOpt = json.NewObjIter(cand)
+    if itOpt.err != 0 {
+        return false
+    }
+    var it = itOpt ?? json.ObjIter.{  }
+    if it.data.len == 0 {
+        return false
+    }
+    let first = it.Next() ?? json.JsonEntry.{  }
+    if first.key.len == 0 || it.pos != cand.len {
+        return false
+    }
+    let k = first.key.as_str()
+    return k == "\"argv\"" || k == "\"final\"" || k == "\"kuda\"" || k == "\"ask\""
+}
+
+// Extract a single unambiguous balanced JSON action object from prose-wrapped or
+// fenced host-LLM output. Rejects multiple top-level JSON objects or invalid shapes.
+func extractAgentActionJson(raw: []u8) -> []u8 {
+    let cleaned = stripMarkdownFences(raw)
+    if cleaned.len == 0 {
+        return b""
+    }
+    if cleaned[0] == 123u8 && cleaned[cleaned.len - 1] == 125u8 && isSingleActionJsonObj(cleaned) {
+        return cleaned
+    }
+    var validObjCount = 0usize
+    var bestStart = 0usize
+    var bestEnd = 0usize
+    var i = 0usize
+    while i < raw.len {
+        if raw[i] != 123u8 {
+            i += 1
+            continue
+        }
+        var j = i
+        var depth = 0usize
+        var inStr = false
+        var esc = false
+        var foundEnd = 0usize
+        while j < raw.len {
+            let c = raw[j]
+            if inStr {
+                if esc {
+                    esc = false
+                } else if c == 92u8 {
+                    esc = true
+                } else if c == 34u8 {
+                    inStr = false
+                }
+            } else {
+                if c == 34u8 {
+                    inStr = true
+                } else if c == 123u8 {
+                    depth += 1
+                } else if c == 125u8 {
+                    if depth == 0 {
+                        break
+                    }
+                    depth -= 1
+                    if depth == 0 {
+                        foundEnd = j + 1
+                        break
+                    }
+                }
+            }
+            j += 1
+        }
+        if foundEnd > i {
+            let cand = raw[i..foundEnd]
+            if isCompleteJsonObj(cand) {
+                validObjCount += 1
+                if validObjCount == 1 && isSingleActionJsonObj(cand) {
+                    bestStart = i
+                    bestEnd = foundEnd
+                }
+                i = foundEnd
+                continue
+            }
+        }
+        i += 1
+    }
+    if validObjCount == 1 && bestEnd > bestStart {
+        return raw[bestStart..bestEnd]
+    }
+    return b""
+}
+
+func formatRejectedPreview(raw: []u8, mut dst: []mut u8) -> str {
+    let trimmed = text.TrimAscii(raw)
+    if trimmed.len == 0 {
+        return "<empty>"
+    }
+    if containsSecretPattern(trimmed) {
+        return "[redacted: contains potential secret]"
+    }
+    var limit = trimmed.len
+    let truncated = limit > 160
+    if truncated {
+        limit = 160
+    }
+    var wb = text.NewStringBuilder(dst)
+    for i in 0..limit {
+        let c = trimmed[i]
+        if c < 32u8 || c == 127u8 {
+            let _ = wb.AppendByte(32u8)
+        } else {
+            let _ = wb.AppendByte(c)
+        }
+    }
+    if truncated {
+        let _ = wb.Append("...")
+    }
+    return wb.String()
+}
 
 func hostLlmDecision(cfg: &Config, space: str, history: []u8) -> bool uses /env:ro, /net:rw, /io/stderr:wo, /fs:rw, /proc:exec, /clock:ro, /rand:ro {
+    return hostLlmDecisionWithHint(cfg, space, history, "")
+}
+
+func hostLlmDecisionWithHint(cfg: &Config, space: str, history: []u8, extraHint: str) -> bool uses /env:ro, /net:rw, /io/stderr:wo, /fs:rw, /proc:exec, /clock:ro, /rand:ro {
     if cfg.backend == "--local" {
-        return localDecision(cfg, space, history)
+        if !localDecisionWithHint(cfg, space, history, extraHint) {
+            return false
+        }
+        let extracted = extractAgentActionJson(response[0..responseLen])
+        if extracted.len > 0 && extracted.len < response.len {
+            let n = copyInto(response[..], extracted)
+            responseLen = n
+        }
+        return responseLen > 0 && responseLen < response.len
     }
     var scriptBuf: [4096]u8
     var promptBuf: [4096]u8
-    let sysPrompt = buildAgentSystemPrompt(cfg, scriptBuf[..], promptBuf[..])
+    var sysPrompt = buildAgentSystemPrompt(cfg, scriptBuf[..], promptBuf[..])
+    if extraHint.len > 0 {
+        let merged = concat(sysPrompt, extraHint, provHintPromptBuf[..])
+        if merged.len > 0 {
+            sysPrompt = merged
+        }
+    }
     let effort = effortFor(cfg, history)
     let timeoutVal = json.ReadU64(cfg.timeout.bytes()) ?? 180000u64
     let mcfg = OneshotModelCfg.{
@@ -1647,6 +1990,7 @@ func hostLlmDecision(cfg: &Config, space: str, history: []u8) -> bool uses /env:
         egressSock: cfg.egressSock,
         egressModelSock: cfg.egressModelSock,
         egressUrl: cfg.egressUrl,
+        egressGateway: cfg.egressGateway,
         awsRegion: cfg.awsRegion,
         awsProfile: cfg.awsProfile,
         timeoutMs: timeoutVal,
@@ -1657,10 +2001,13 @@ func hostLlmDecision(cfg: &Config, space: str, history: []u8) -> bool uses /env:
     if raw.len == 0 {
         return false
     }
-    let cleaned = stripMarkdownFences(raw)
-    if cleaned.len == 0 || cleaned.len >= response.len {
-        return false
+    let extracted = extractAgentActionJson(raw)
+    if extracted.len > 0 && extracted.len < response.len {
+        responseLen = copyInto(response[..], extracted)
+        return responseLen > 0 && responseLen < response.len
     }
-    responseLen = copyInto(response[..], cleaned)
+    let fallback = stripMarkdownFences(raw)
+    let take = if fallback.len >= response.len { response.len - 1 } else { fallback.len }
+    responseLen = copyInto(response[..], fallback[0..take])
     return responseLen > 0 && responseLen < response.len
 }

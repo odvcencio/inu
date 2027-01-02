@@ -71,9 +71,9 @@ func egressSockForModel(cfg: &Config) -> str {
 }
 
 // Build single-line JSON request for k8d's AF_UNIX egress.sock protocol:
-// {"method":"POST","url":"...","headers":{...},"cost_micros":0,"body":"..."}\n
+// {"method":"POST","url":"...","gateway":"...","headers":{...},"cost_micros":0,"body":"..."}\n
 // Never sends Authorization/x-api-key/x-goog-api-key; host Vault/Factotum injects credentials.
-func buildEgressEnvelope(url: str, body: []u8, anthropic: bool, mut dst: []mut u8) -> []u8 {
+func buildEgressEnvelopeWithGateway(url: str, gateway: str, body: []u8, anthropic: bool, mut dst: []mut u8) -> []u8 {
     if dst.len < 64 {
         return b""
     }
@@ -81,6 +81,9 @@ func buildEgressEnvelope(url: str, body: []u8, anthropic: bool, mut dst: []mut u
     json.ObjBegin(&mut w, dst)
     field(&mut w, dst, "method", "POST")
     field(&mut w, dst, "url", url)
+    if gateway.len > 0 {
+        field(&mut w, dst, "gateway", gateway)
+    }
     json.Key(&mut w, dst, b"headers")
     json.ObjBegin(&mut w, dst)
     field(&mut w, dst, "Content-Type", "application/json")
@@ -99,6 +102,10 @@ func buildEgressEnvelope(url: str, body: []u8, anthropic: bool, mut dst: []mut u
     }
     dst[encoded.len] = 10u8
     return dst[0..encoded.len + 1]
+}
+
+func buildEgressEnvelope(url: str, body: []u8, anthropic: bool, mut dst: []mut u8) -> []u8 {
+    return buildEgressEnvelopeWithGateway(url, "", body, anthropic, dst)
 }
 
 // Parse k8d egress.sock reply: `<http_status_int>\n<raw_response_body>` + EOF.
@@ -182,9 +189,29 @@ func egressPostUnix(sockPath: str, envelope: []u8, mut rawBuf: []mut u8, statusO
     } else if *statusOut == 403 {
         eprintln("inu: egress host denied by gateway policy (403 EUS5102)")
     } else if *statusOut == 404 {
-        eprintln("inu: egress tape miss in replay mode (404 EUS5103)")
+        if str.contains(body.as_str(), "EUS5103") {
+            eprintln("inu: egress tape miss in replay mode (404 EUS5103)")
+        } else {
+            var errBuf: [256]u8
+            var prevBuf: [192]u8
+            let (okE, errStr) = unescapeJsonStr(value(body, "error"), errBuf[..])
+            if okE && errStr.len > 0 {
+                eprintln("inu: egress returned 404 ({})", formatRejectedPreview(errStr.bytes(), prevBuf[..]))
+            } else {
+                eprintln("inu: egress returned 404 (not found)")
+            }
+        }
     } else if *statusOut == 503 {
         eprintln("inu: egress vault sealed or unavailable (503)")
+    } else if *statusOut != 200 && *statusOut != 0 {
+        var errBuf: [256]u8
+        var prevBuf: [192]u8
+        let (okE, errStr) = unescapeJsonStr(value(body, "error"), errBuf[..])
+        if okE && errStr.len > 0 {
+            eprintln("inu: egress returned HTTP {} ({})", *statusOut, formatRejectedPreview(errStr.bytes(), prevBuf[..]))
+        } else {
+            eprintln("inu: egress returned HTTP {}", *statusOut)
+        }
     }
     return body
 }
@@ -386,6 +413,14 @@ func buildAgentSystemPrompt(cfg: &Config, mut scriptBuf: []mut u8, mut promptBuf
             """
         base = concat(instructions, scripts, scriptBuf)
     }
+    if cfg.kuda {
+        let kudaHint = "\nThe host Kuda compiler is mounted read-only at /toolchain/kuda (and on PATH inside /bin/sh). To run Kuda CLI commands such as check, verify, build, or test, use {\"argv\":[\"/toolchain/kuda\",\"test\",\"--require-tests\",\".\"]}."
+        let merged = concat(base, kudaHint, promptBuf)
+        if merged.len > 0 {
+            let n = copyInto(scriptBuf, merged.bytes())
+            base = scriptBuf[0..n].as_str()
+        }
+    }
     if cfg.coordinator.len > 0 {
         return concat(base, "\nA coordinator is available. To ask it a question use {\"ask\":\"your question\"}. Its reply arrives as a user step. Follow the latest user instruction before finishing.", promptBuf)
     }
@@ -393,9 +428,20 @@ func buildAgentSystemPrompt(cfg: &Config, mut scriptBuf: []mut u8, mut promptBuf
 }
 
 func localDecision(cfg: &Config, space: str, history: []u8) -> bool uses /env:ro, /net:rw, /io/stderr:wo, /fs:rw {
+    return localDecisionWithHint(cfg, space, history, "")
+}
+
+func localDecisionWithHint(cfg: &Config, space: str, history: []u8, extraHint: str) -> bool uses /env:ro, /net:rw, /io/stderr:wo, /fs:rw {
     var scriptBuf: [4096]u8
     var promptBuf: [4096]u8
-    let sysPrompt = buildAgentSystemPrompt(cfg, scriptBuf[..], promptBuf[..])
+    var hintBuf: [5120]u8
+    var sysPrompt = buildAgentSystemPrompt(cfg, scriptBuf[..], promptBuf[..])
+    if extraHint.len > 0 {
+        let merged = concat(sysPrompt, extraHint, hintBuf[..])
+        if merged.len > 0 {
+            sysPrompt = merged
+        }
+    }
     let effort = effortFor(cfg, history)
     let useEgress = cfg.egressUrl.len > 0
     let anthropic = useEgress && isAnthropicMessagesUrl(cfg.egressUrl)
@@ -442,7 +488,7 @@ func localDecision(cfg: &Config, space: str, history: []u8) -> bool uses /env:ro
 
     if useEgress {
         let sockPath = egressSockForModel(cfg)
-        let envLine = buildEgressEnvelope(cfg.egressUrl, body, anthropic, egressWire[..])
+        let envLine = buildEgressEnvelopeWithGateway(cfg.egressUrl, cfg.egressGateway, body, anthropic, egressWire[..])
         if envLine.len == 0 {
             eprintln("inu: egress request exceeds maximum wire size")
             return false

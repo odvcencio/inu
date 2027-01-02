@@ -104,7 +104,7 @@ test "swarm step forwards Tier-2 warm KVM, capability sockets and egress URL int
     b = text.NewStringBuilder(storage[..])
     let cfg2 = Config.{
         backend: "--local",
-        driver: "gpt-4o",
+        driver: "openai/gpt-6.3-astra",
         timeout: "60000",
         workerTimeout: "30000",
         tier: "2",
@@ -115,6 +115,7 @@ test "swarm step forwards Tier-2 warm KVM, capability sockets and egress URL int
         egressSock: "/tmp/egr.sock",
         egressModelSock: "/tmp/model.sock",
         egressUrl: "https://api.openai.com/v1/chat/completions",
+        egressGateway: "openai-main",
     }
     assert(step(&mut b, &cfg2, "/usr/local/bin/inu", &t))
     let r2 = b.String()
@@ -126,6 +127,7 @@ test "swarm step forwards Tier-2 warm KVM, capability sockets and egress URL int
     assert(str.contains(r2, "\"--egress-sock\", \"/tmp/egr.sock\""))
     assert(str.contains(r2, "\"--egress-model-sock\", \"/tmp/model.sock\""))
     assert(str.contains(r2, "\"--egress-url\", \"https://api.openai.com/v1/chat/completions\""))
+    assert(str.contains(r2, "\"--egress-gateway\", \"openai-main\""))
 }
 
 test "S_IFSOCK validation fails closed on non-sockets and accepts live AF_UNIX sockets" {
@@ -188,11 +190,12 @@ test "egress URL validation, zero-secret wire envelope and response parser" {
 
     // OpenAI wire envelope: single line + trailing newline, zero secret headers.
     var wire: [2048]u8
-    let envOpenAI = buildEgressEnvelope("https://api.openai.com/v1/chat/completions", b"{\"model\":\"gpt-4o\",\"messages\":[]}", false, wire[..])
+    let envOpenAI = buildEgressEnvelopeWithGateway("https://api.openai.com/v1/chat/completions", "llm-gw", b"{\"model\":\"openai/gpt-6.3-astra\",\"messages\":[]}", false, wire[..])
     assert(envOpenAI.len > 0 && envOpenAI[envOpenAI.len - 1] == 10u8)
     let envStr = envOpenAI[0..envOpenAI.len - 1].as_str()
     assert(value(envOpenAI[0..envOpenAI.len - 1], "method").as_str() == "\"POST\"")
     assert(value(envOpenAI[0..envOpenAI.len - 1], "url").as_str() == "\"https://api.openai.com/v1/chat/completions\"")
+    assert(value(envOpenAI[0..envOpenAI.len - 1], "gateway").as_str() == "\"llm-gw\"")
     assert(value(envOpenAI[0..envOpenAI.len - 1], "cost_micros").as_str() == "0")
     assert(str.contains(envStr, "\"Content-Type\":\"application/json\""))
     assert(!str.contains(envStr, "Authorization"))
@@ -370,4 +373,16 @@ test "makeCell separates kudaBin from adapter" {
     assert(c.adapter == "/tmp/inutestdir123/adapter")
     assert(c.kudaBin == "/tmp/inutestdir123/kuda")
     assert(c.adapter != c.kudaBin)
+}
+
+test "buildAgentSystemPrompt documents /toolchain/kuda when --kuda is enabled" {
+    var sb: [4096]u8
+    var pb: [4096]u8
+    let cfgOff = Config.{ backend: "--cursor", kuda: false }
+    let pOff = buildAgentSystemPrompt(&cfgOff, sb[..], pb[..])
+    assert(!str.contains(pOff, "/toolchain/kuda"))
+
+    let cfgOn = Config.{ backend: "--cursor", kuda: true }
+    let pOn = buildAgentSystemPrompt(&cfgOn, sb[..], pb[..])
+    assert(str.contains(pOn, "/toolchain/kuda"))
 }

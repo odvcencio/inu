@@ -158,8 +158,12 @@ func maybeRunMockRole(argc: usize) -> (bool, i32) uses /io/stdin:ro, /io/stdout:
     }
 
     if role == "harness-pr-tmpl" {
-        let _ = readStdinAll(stdinBuf[..])
-        println("{\"title\":\"Add templated change\",\"body\":\"## Summary\\nUpdates `src/app.kd`.\\n\\n## Checklist\\n- [x] Unit tests pass\\n- [x] Docs checked\\n\"}")
+        let n = readStdinAll(stdinBuf[..])
+        if str.contains(stdinBuf[0..n].as_str(), "kuda check cmd/inu") {
+            println("{\"title\":\"Add templated PR with command\",\"body\":\"## Summary\\nUpdates `src/app.kd`.\\n\\n## Testing\\n- [x] `kuda check cmd/inu` passes\\n- [x] Unit tests pass\\n\"}")
+        } else {
+            println("{\"title\":\"Add templated change\",\"body\":\"## Summary\\nUpdates `src/app.kd`.\\n\\n## Checklist\\n- [x] Unit tests pass\\n- [x] Docs checked\\n\"}")
+        }
         return (true, 0)
     }
 
@@ -318,7 +322,7 @@ func fail(name: str, detail: str) -> bool uses /io/stderr:wo {
 
 // ── Part A: Offline Deterministic Tests ──────────────────────────────────────
 
-func runOfflineSuite() -> bool uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+func runOfflineSuite() -> bool uses /proc:exec, /fs:rw, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     var repoBuf: [640]u8
     var bareBuf: [640]u8
     var hOkBuf: [640]u8
@@ -822,6 +826,171 @@ func runOfflineSuite() -> bool uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, 
         return fail("pr-breaking-auto", brOut)
     }
     pass("pr --template validation, --body-file round-trip, --breaking=auto, mock gh create/edit/--no-update (0600)")
+
+    // 9. v0.7.1 regressions:
+    // 9a. `inu pr --strict` + `.github/PULL_REQUEST_TEMPLATE.md` command + plain `--context-file ## Testing`
+    let coMain = ["checkout", "main"]
+    let _ = mustGit(repo, coMain[..])
+    let coTmplBr = ["checkout", "-b", "feat/pr-tmpl-v071"]
+    if !mustGit(repo, coTmplBr[..]) { return fail("pr-strict-template-setup", "checkout feat/pr-tmpl-v071") }
+    let _ = mkdirP(format(pBuf[..], "{}/.github", repo) ?? "")
+    let _ = mkdirP(format(pBuf[..], "{}/src", repo) ?? "")
+    let tmplCmdPath = format(pBuf[..], "{}/.github/PULL_REQUEST_TEMPLATE.md", repo) ?? ""
+    let _ = writeFile(tmplCmdPath, b"## Summary\nDescribe change.\n\n## Testing\n- [ ] `kuda check cmd/inu` passes\n- [ ] Unit tests pass\n")
+    let _ = writeFile(format(pBuf[..], "{}/src/app.kd", repo) ?? "", b"func app() -> i32 { return 7 }\n")
+    let addTmpl9 = ["add", ".github/PULL_REQUEST_TEMPLATE.md", "src/app.kd"]
+    let cmTmpl9 = ["commit", "-m", "feat: add template with kuda check"]
+    if !mustGit(repo, addTmpl9[..]) || !mustGit(repo, cmTmpl9[..]) {
+        return fail("pr-strict-template-setup", "commit updated PR template")
+    }
+    let _ = mustGit(repo, coMain[..])
+    var plainNoteBuf: [640]u8
+    let plainNotePath = format(plainNoteBuf[..], "{}/plain-testing-note.md", root) ?? ""
+    let _ = writeFile(plainNotePath, b"## Testing\nRan full verification locally with 5 checks.\n")
+    let prTmplStrict = [inuBin, "pr", "-C", repo, "--harness", hPrTmpl, "--head", "feat/pr-tmpl-v071", "--context-file", plainNotePath, "--dry-run", "--strict"]
+    if runInDir(root, prTmplStrict[..], b"", outBuf[..], &mut n) != 0 {
+        return fail("pr-strict-template-catch22", outBuf[0..n].as_str())
+    }
+    let tmplStrictOut = outBuf[0..n].as_str()
+    if !str.contains(tmplStrictOut, "Ran full verification locally with 5 checks.") ||
+       !str.contains(tmplStrictOut, "- [x] `kuda check cmd/inu` passes") ||
+       !str.contains(tmplStrictOut, "- [x] Unit tests pass") {
+        return fail("pr-strict-template-merge", tmplStrictOut)
+    }
+
+    // 9b. Unbounded > 600 KiB staged diff commit + --split + streaming conflict marker > 600 KiB
+    var bigBuf: [640]u8
+    let bigFile = format(bigBuf[..], "{}/big-data.txt", repo) ?? ""
+    let bigFd = fs.open_new(bigFile) ?? -1i32
+    if bigFd < 0 { return fail("large-diff", "open big-data.txt") }
+    let line64 = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n"
+    for _ in 0..10000usize {
+        let _ = fs.write_fd(bigFd, line64)
+    }
+    fs.close(bigFd)
+    let addBig = ["add", "big-data.txt"]
+    if !mustGit(repo, addBig[..]) { return fail("large-diff", "git add big-data.txt") }
+    let bigSplit = [inuBin, "commit", "-C", repo, "--split"]
+    if runInDir(root, bigSplit[..], b"", outBuf[..], &mut n) != 0 || !str.contains(outBuf[0..n].as_str(), "\"digest\":\"sha256:") {
+        return fail("large-diff-split", outBuf[0..n].as_str())
+    }
+    let bigCommit = [inuBin, "commit", "-C", repo, "--harness", hOk, "--yes", "--strict"]
+    if runInDir(root, bigCommit[..], b"", outBuf[..], &mut n) != 0 {
+        return fail("large-diff-commit", outBuf[0..n].as_str())
+    }
+    // Streaming conflict marker at > 600 KiB offset MUST still be caught & refused!
+    let bigFile2 = format(bigBuf[..], "{}/big-conflict.txt", repo) ?? ""
+    let bigFd2 = fs.open_new(bigFile2) ?? -1i32
+    if bigFd2 < 0 { return fail("large-conflict", "open big-conflict.txt") }
+    for _ in 0..10000usize {
+        let _ = fs.write_fd(bigFd2, line64)
+    }
+    let _ = fs.write_fd(bigFd2, b"<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> other\n")
+    fs.close(bigFd2)
+    let addBig2 = ["add", "big-conflict.txt"]
+    if !mustGit(repo, addBig2[..]) { return fail("large-conflict", "git add") }
+    let bigConflictCmd = [inuBin, "commit", "-C", repo, "--harness", hOk, "--dry-run"]
+    if runInDir(root, bigConflictCmd[..], b"", outBuf[..], &mut n) == 0 || !str.contains(outBuf[0..n].as_str(), "merge conflicts") {
+        return fail("large-conflict-refuse", outBuf[0..n].as_str())
+    }
+    let _ = mustGit(repo, resetClean[..])
+    let _ = mustGit(repo, rmB[..])
+
+    // 9c. Detached HEAD upfront refusal for `inu commit --push` (creates ZERO local commits!)
+    let detachCmd = ["checkout", "--detach", "HEAD"]
+    if !mustGit(repo, detachCmd[..]) { return fail("detach-head", "git checkout --detach") }
+    let fDet = format(pBuf[..], "{}/detach.kd", repo) ?? ""
+    let _ = writeFile(fDet, b"func det() -> i32 { return 1 }\n")
+    let addDet = ["add", "detach.kd"]
+    if !mustGit(repo, addDet[..]) { return fail("detach-head", "git add") }
+    var detBeforeN = 0usize
+    let _ = runGit(repo, cntLocal[..], auxBuf[..], &mut detBeforeN)
+    let detBefore = text.TrimAscii(auxBuf[0..detBeforeN]).as_str()
+    var detBeforeCopy: [32]u8
+    var dbLen = detBefore.len
+    if dbLen > 32 { dbLen = 32 }
+    for di in 0..dbLen { detBeforeCopy[di] = detBefore.bytes()[di] }
+    let detPush = [inuBin, "commit", "-C", repo, "--harness", hOk, "--yes", "--push"]
+    if runInDir(root, detPush[..], b"", outBuf[..], &mut n) == 0 || !str.contains(outBuf[0..n].as_str(), "detached HEAD") {
+        return fail("detach-head-refuse", outBuf[0..n].as_str())
+    }
+    var detAfterN = 0usize
+    let _ = runGit(repo, cntLocal[..], auxBuf[..], &mut detAfterN)
+    if text.TrimAscii(auxBuf[0..detAfterN]).as_str() != detBeforeCopy[0..dbLen].as_str() {
+        return fail("detach-head-no-commit", "detached --push created a commit before failing!")
+    }
+    let _ = mustGit(repo, resetClean[..])
+    let _ = mustGit(repo, rmB[..])
+    let _ = mustGit(repo, coMain[..])
+
+    // 9d. `--split --split-plan <new>` writes file, sub-buckets tests, and `--split-apply <file>` applies cleanly!
+    let _ = mkdirP(format(pBuf[..], "{}/subpkg", repo) ?? "")
+    let _ = writeFile(format(pBuf[..], "{}/subpkg/core.kd", repo) ?? "", b"func core() -> i32 { return 1 }\n")
+    let _ = writeFile(format(pBuf[..], "{}/subpkg/core_test.kd", repo) ?? "", b"test \"core\" { assert(true) }\n")
+    let _ = writeFile(format(pBuf[..], "{}/NOTES.md", repo) ?? "", b"# Notes\n")
+    let addSub = ["add", "subpkg/core.kd", "subpkg/core_test.kd", "NOTES.md"]
+    if !mustGit(repo, addSub[..]) { return fail("split-ergonomics", "git add") }
+    var newPlanBuf: [640]u8
+    let newPlanPath = format(newPlanBuf[..], "{}/auto-written-plan.json", root) ?? ""
+    let spWrite = [inuBin, "commit", "-C", repo, "--split", "--split-plan", newPlanPath]
+    if runInDir(root, spWrite[..], b"", outBuf[..], &mut n) != 0 || !fs.exists(newPlanPath) {
+        return fail("split-plan-write", outBuf[0..n].as_str())
+    }
+    let writtenPlan = readFileStr(newPlanPath, fileBuf[..])
+    if !str.contains(writtenPlan, "\"name\":\"subpkg\"") ||
+       !str.contains(writtenPlan, "\"name\":\"subpkg:tests\"") ||
+       !str.contains(writtenPlan, "\"depends_on\":[\"subpkg\"]") ||
+       !str.contains(writtenPlan, "\"name\":\".:docs\"") {
+        return fail("split-subbucket", writtenPlan)
+    }
+    let spApplyShort = [inuBin, "commit", "-C", repo, "--harness", hOk, "--split-apply", newPlanPath, "--yes"]
+    if runInDir(root, spApplyShort[..], b"", outBuf[..], &mut n) != 0 {
+        return fail("split-apply-shorthand", outBuf[0..n].as_str())
+    }
+
+    // 9e. Upfront `--backend=local` missing model RC=2, staged `git rm` with `--codex <deleted>`, & `inu doctor`
+    let badLocC = [inuBin, "commit", "-C", repo, "--backend=local", "--dry-run"]
+    let badLocP = [inuBin, "pr", "-C", repo, "--backend=local", "--dry-run"]
+    if runInDir(root, badLocC[..], b"", outBuf[..], &mut n) != 2 ||
+       runInDir(root, badLocP[..], b"", outBuf[..], &mut n) != 2 {
+        return fail("backend-local-missing-model", "expected RC=2 when --backend=local omits --model")
+    }
+
+    let gitRm = ["rm", "NOTES.md"]
+    if !mustGit(repo, gitRm[..]) { return fail("git-rm-codex", "git rm NOTES.md") }
+    var rmCxEnvBuf: [700]u8
+    let rmCxBinEnv = format(rmCxEnvBuf[..], "INU_CODEX_BIN={}/bin/codex", root) ?? ""
+    let rmCxEnv = [pathEnv, homeEnv, stateEnv, tmpEnv, xdgEnv, rootEnv, rmCxBinEnv]
+    var rmCxOutBuf: [640]u8
+    let rmCxOutPath = format(rmCxOutBuf[..], "{}/git-rm-codex.out", root) ?? ""
+    let rmCodexArgs = ["commit", "-C", repo, "--dry-run", "--codex", "NOTES.md"]
+    let chRmCx = proc.start(inuBin, rmCodexArgs[..], rmCxEnv[..], root, "", rmCxOutPath, rmCxOutPath)
+    if chRmCx.err != 0 { return fail("git-rm-codex", "spawn failed") }
+    let (dRmCx, rcRmCx) = waitChild(chRmCx.val, 10000)
+    if !dRmCx || rcRmCx != 0 {
+        return fail("git-rm-codex", readFileStr(rmCxOutPath, fileBuf[..]))
+    }
+    let rmCxLog = readFileStr(format(pBuf[..], "{}/codex.log", root) ?? "", fileBuf[..])
+    if !str.contains(rmCxLog, "MODEL=\n") {
+        return fail("git-rm-codex-model", rmCxLog)
+    }
+    let _ = mustGit(repo, resetClean[..])
+
+    // `inu doctor` reports tools & provider readiness without printing secret values!
+    let docEnv = [pathEnv, homeEnv, stateEnv, tmpEnv, xdgEnv, rootEnv, "OPENROUTER_API_KEY=sk-secret-never-print-doctor"]
+    var docLogBuf: [640]u8
+    let docLog = format(docLogBuf[..], "{}/doctor.out", root) ?? ""
+    let docArgs = ["doctor"]
+    let chDoc = proc.start(inuBin, docArgs[..], docEnv[..], root, "", docLog, docLog)
+    if chDoc.err != 0 { return fail("doctor", "spawn failed") }
+    let (dDoc, _) = waitChild(chDoc.val, 10000)
+    let docOut = readFileStr(docLog, fileBuf[..])
+    if !dDoc || !str.contains(docOut, "tool git:") || !str.contains(docOut, "tool kuda:") ||
+       !str.contains(docOut, "provider openrouter: ready (OPENROUTER_API_KEY set)") ||
+       str.contains(docOut, "sk-secret-never-print-doctor") {
+        return fail("doctor-out", docOut)
+    }
+    pass("v0.7.1 regressions: pr --strict template+verbatim, >600KiB diff+conflict, detached --push, --split ergonomics, git-rm --codex, doctor")
     return true
 }
 

@@ -322,3 +322,60 @@ test "PR file round-trip, breaking policy, and groundedness checker" {
     assert(str.contains(wTxt, "cmd/inu/fake.kd"))
     assert(str.contains(wTxt, "go test ./..."))
 }
+
+test "buildDefaultSplitPlan sub-buckets tests and root docs with depends_on ordering" {
+    let staged = ["cmd/inu/commit.kd", "cmd/inu/commit_pr_test.kd", "README.md", "kuda.toml"]
+    let dig = "sha256:123456"
+    var planBuf: [4096]u8
+    let plan = buildDefaultSplitPlan(staged[..], dig, planBuf[..])
+    assert(plan.len > 0)
+    assert(str.contains(plan.as_str(), "\"name\":\"cmd/inu\""))
+    assert(str.contains(plan.as_str(), "\"name\":\"cmd/inu:tests\""))
+    assert(str.contains(plan.as_str(), "\"depends_on\":[\"cmd/inu\"]"))
+    assert(str.contains(plan.as_str(), "\"name\":\".:docs\""))
+    assert(str.contains(plan.as_str(), "\"name\":\".\""))
+
+    let (ok, gCount, _) = parseAndValidateSplitPlan(plan, dig, staged[..])
+    assert(ok && gCount == 4)
+    var codePos = 99usize
+    var testPos = 99usize
+    for oi in 0..gCount {
+        let gi = splitOrder[oi]
+        let nm = splitGroups[gi].name[0..splitGroups[gi].nameLen].as_str()
+        if nm == "cmd/inu" { codePos = oi }
+        if nm == "cmd/inu:tests" { testPos = oi }
+    }
+    assert(codePos < testPos)
+}
+
+test "mergeVerbatimAuthorSections preserves PR template checkboxes alongside plain verbatim Testing" {
+    let tmpl = b"## Summary\nDescribe change.\n\n## Testing\n- [ ] `kuda check cmd/inu` passes\n- [ ] `kuda test --require-tests cmd/inu` passes\n"
+    parsePrTemplateText(tmpl)
+    prAuthorSecsLen = 0
+    var poolPos = 0usize
+    let note = b"## Testing\nRan full suite: 35 passed, 0 failed."
+    extractVerbatimSectionsFromNote(note, &mut poolPos)
+    assert(prAuthorSecsLen == 1)
+
+    let modelBody = b"## Summary\nFixes template merge.\n\n## Testing\n- [x] `kuda check cmd/inu` passes\n- [ ] `kuda test --require-tests cmd/inu` passes\n"
+    var mergedBuf: [8192]u8
+    let merged = mergeVerbatimAuthorSections(modelBody, mergedBuf[..])
+    let ms = merged.as_str()
+    assert(str.contains(ms, "Ran full suite: 35 passed, 0 failed."))
+    assert(str.contains(ms, "- [x] `kuda check cmd/inu` passes"))
+    assert(str.contains(ms, "- [ ] `kuda test --require-tests cmd/inu` passes"))
+    let (okT, _) = validateBodyAgainstTemplate(merged)
+    assert(okT)
+    prTemplateHeadingCount = 0
+    prTemplateCheckCount = 0
+}
+
+test "isAddedConflictLine detects streaming git conflict markers accurately" {
+    assert(isAddedConflictLine(b"+<<<<<<< HEAD", 13))
+    assert(isAddedConflictLine(b"+=======", 8))
+    assert(isAddedConflictLine(b"+=======\r", 9))
+    assert(isAddedConflictLine(b"+>>>>>>> feat", 13))
+    assert(!isAddedConflictLine(b"+=======extra", 13))
+    assert(!isAddedConflictLine(b" <<<<<<< HEAD", 13))
+    assert(!isAddedConflictLine(b"-=======", 8))
+}

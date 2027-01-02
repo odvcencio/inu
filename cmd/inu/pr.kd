@@ -120,9 +120,10 @@ func prUsage() uses /io/stdout:wo {
           --peer IP:PORT             Tailnet IPv4:port peer for --local
           --egress-sock PATH         k8d egress.sock (S_IFSOCK) for --openrouter/--bedrock/--local
           --egress-model-sock PATH   Dedicated egress.sock (S_IFSOCK) for --openrouter/--bedrock/--local
-          --egress-url URL           Upstream LLM URL sent over egress.sock (--local)
+          --egress-url URL           Upstream LLM URL sent over egress.sock (--local/--openrouter/--bedrock)
+          --egress-gateway NAME      Named k8d egress gateway field in egress.sock request envelope
           --harness PATH             Use executable harness reading prompt on stdin
-          --effort, --reasoning LVL  Reasoning effort: low|medium|high|xhigh
+          --effort, --reasoning LVL  Reasoning effort: auto|low|medium|high|xhigh|max
           --timeout-ms N             Model generation timeout in milliseconds (default: 180000)
           --verbose                  Show model timing/token stats
           --minimal-output, --min    Minimal output
@@ -602,6 +603,33 @@ func applyPrBreakingPolicy(body: []u8, files: []str, policy: str, quiet: bool, m
     return dst[0..n]
 }
 
+func findCheckboxLineOutsideFences(body: []u8, item: str, mut lineOut: []mut u8) -> (bool, str) {
+    var pos = 0usize
+    var inFence = false
+    var fenceChar = 0u8
+    var fenceLen = 0usize
+    while pos < body.len {
+        var end = pos
+        while end < body.len && body[end] != 10u8 {
+            end += 1
+        }
+        let trimmed = text.TrimAscii(body[pos..end])
+        pos = end + 1
+        if updateFenceState(trimmed, &mut inFence, &mut fenceChar, &mut fenceLen) || inFence {
+            continue
+        }
+        let ls = trimmed.as_str()
+        let isBox = str.starts_with(ls, "- [ ] ") || str.starts_with(ls, "- [x] ") ||
+            str.starts_with(ls, "- [X] ") || str.starts_with(ls, "* [ ] ") ||
+            str.starts_with(ls, "* [x] ") || str.starts_with(ls, "* [X] ")
+        if isBox && str.contains(ls, item) {
+            let n = copyInto(lineOut, trimmed)
+            return (true, lineOut[0..n].as_str())
+        }
+    }
+    return (false, "")
+}
+
 func mergeVerbatimAuthorSections(body: []u8, mut dst: []mut u8) -> []u8 {
     if prAuthorSecsLen == 0 {
         let n = copyInto(dst, body)
@@ -652,6 +680,31 @@ func mergeVerbatimAuthorSections(body: []u8, mut dst: []mut u8) -> []u8 {
             let _ = wb.Append(head)
             let _ = wb.Append("\n\n")
             let _ = wb.Append(secBody)
+        }
+        // Preserve required PR template checklist items alongside verbatim author
+        // Testing sections so stripping the model's Testing block never drops them.
+        if kind == PR_SEC_TESTING && hasKind[PR_SEC_TESTING] && prTemplateCheckCount > 0 {
+            var addedHeader = false
+            var lineBuf: [256]u8
+            for ci in 0..prTemplateCheckCount {
+                let item = prTemplateChecks[ci][0..prTemplateCheckLens[ci]].as_str()
+                let (alreadyPresent, _) = findCheckboxLineOutsideFences(wb.Bytes(), item, lineBuf[..])
+                if alreadyPresent {
+                    continue
+                }
+                if !addedHeader {
+                    let _ = wb.Append("\n")
+                    addedHeader = true
+                }
+                let (inModel, modelLine) = findCheckboxLineOutsideFences(body, item, lineBuf[..])
+                if inModel && modelLine.len > 0 {
+                    let _ = wb.Append("\n")
+                    let _ = wb.Append(modelLine)
+                } else {
+                    let _ = wb.Append("\n- [ ] ")
+                    let _ = wb.Append(item)
+                }
+            }
         }
     }
     return text.TrimAscii(wb.Bytes())
@@ -993,8 +1046,8 @@ func prCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, 
             }
             opts.model.peer = v
         } else if flag == "--effort" || flag == "--reasoning" {
-            if v != "auto" && v != "low" && v != "medium" && v != "high" && v != "xhigh" {
-                return failUsage("expected low, medium, high, or xhigh for --effort")
+            if v != "auto" && v != "low" && v != "medium" && v != "high" && v != "xhigh" && v != "max" {
+                return failUsage("expected auto, low, medium, high, xhigh, or max for --effort")
             }
             opts.model.effort = v
         } else if flag == "--egress-sock" {
@@ -1003,6 +1056,11 @@ func prCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, 
             opts.model.egressModelSock = v
         } else if flag == "--egress-url" {
             opts.model.egressUrl = v
+        } else if flag == "--egress-gateway" {
+            if !validEgressGateway(v) {
+                return failUsage("invalid --egress-gateway (1..64 bytes of [a-zA-Z0-9._-])")
+            }
+            opts.model.egressGateway = v
         } else if flag == "--timeout-ms" {
             let k = json.ReadU64(v.bytes()) ?? 0u64
             if !digitsOnly(v) || k == 0 || k > 3600000 {
@@ -1052,15 +1110,25 @@ func prCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, 
     if opts.model.backend == "--harness" && opts.model.harness.len == 0 {
         opts.model.harness = os.env("INU_HARNESS") ?? ""
     }
+    if opts.model.backend == "--local" && !validModel(opts.model.model) {
+        return failUsage("--backend local requires --model MODEL (or use --local MODEL)")
+    }
+    if opts.model.model.len > 0 && opts.model.backend != "--harness" && !validModelForBackend(opts.model.backend, opts.model.model) {
+        return failUsage("invalid model slug for selected backend")
+    }
     if opts.model.egressSock.len > 0 && !validUnixSocket(opts.model.egressSock) {
         return failUsage("--egress-sock must be an existing Unix domain socket (S_IFSOCK)")
     }
     if opts.model.egressModelSock.len > 0 && !validUnixSocket(opts.model.egressModelSock) {
         return failUsage("--egress-model-sock must be an existing Unix domain socket (S_IFSOCK)")
     }
+    if opts.model.egressGateway.len > 0 && opts.model.egressSock.len == 0 && opts.model.egressModelSock.len == 0 {
+        return failUsage("--egress-gateway requires --egress-model-sock or --egress-sock")
+    }
     if opts.model.egressUrl.len > 0 {
-        if !validEgressUrl(opts.model.egressUrl) || opts.model.backend != "--local" || (opts.model.egressSock.len == 0 && opts.model.egressModelSock.len == 0) || opts.model.peer.len > 0 {
-            return failUsage("--egress-url requires --local MODEL and --egress-model-sock/--egress-sock (without --peer)")
+        let egOkBackend = opts.model.backend == "--local" || opts.model.backend == "--openrouter" || opts.model.backend == "--bedrock"
+        if !validEgressUrl(opts.model.egressUrl) || !egOkBackend || (opts.model.egressSock.len == 0 && opts.model.egressModelSock.len == 0) || opts.model.peer.len > 0 {
+            return failUsage("--egress-url requires --local/--openrouter/--bedrock and --egress-model-sock/--egress-sock (without --peer)")
         }
     } else if opts.model.egressModelSock.len > 0 && opts.model.backend != "--openrouter" && opts.model.backend != "--bedrock" {
         return failUsage("--egress-model-sock requires --openrouter, --bedrock, or --local MODEL with --egress-url")
@@ -1149,6 +1217,8 @@ func prCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, 
     }
 
     // Discover PR template when --template=true.
+    prTemplateHeadingCount = 0
+    prTemplateCheckCount = 0
     var hasTmpl = false
     var tmplLen = 0usize
     var tmplSource = ""
@@ -1303,6 +1373,10 @@ func prCommand(argc: usize) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs:rw, 
         let _ = sa.Append("\n")
         for f in changedFiles {
             let _ = sa.Append(f)
+            let _ = sa.Append("\n")
+        }
+        if hasTmpl && tmplLen > 0 {
+            let _ = sa.Append(prTemplateBuf[0..tmplLen].as_str())
             let _ = sa.Append("\n")
         }
         let _ = sa.Append(notesWb.Bytes().as_str())

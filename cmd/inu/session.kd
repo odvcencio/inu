@@ -261,7 +261,12 @@ func context(cfg: &Config, t: &Task, space: str) -> []u8 uses /fs:ro {
     json.ObjBegin(&mut w, transcript[..])
     field(&mut w, transcript[..], "name", t.name)
     field(&mut w, transcript[..], "prompt", t.prompt)
-    field(&mut w, transcript[..], "workspace", space)
+    // Omit ephemeral random workspace IDs from non-Glimmer host LLM prompts so
+    // k8d --replay-tape request hashes stay 100% deterministic across runs and
+    // provider prompt caches hit reliably.
+    if cfg.backend == "--stdio" || cfg.backend == "--model" || glimmer(cfg) {
+        field(&mut w, transcript[..], "workspace", space)
+    }
     if cfg.intent.len > 0 {
         field(&mut w, transcript[..], "mode", cfg.intent)
     }

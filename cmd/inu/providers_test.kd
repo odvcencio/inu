@@ -5,19 +5,22 @@ import (
 )
 
 test "AWS SigV4 golden vectors match for Bedrock model ID, session token, and ARN" {
+    assert(DEFAULT_OPENROUTER_MODEL == "anthropic/claude-sonnet-5.6")
+    assert(DEFAULT_BEDROCK_MODEL == "us.anthropic.claude-sonnet-5-6")
+
     // 1. Standard Bedrock cross-region model ID (colon encoded once on wire, twice in canonical URI).
     var epBuf: [512]u8
-    let ep = buildBedrockEndpoint("", "us-east-1", "us.anthropic.claude-sonnet-4-20250514-v1:0", epBuf[..])
-    assert(ep == "https://bedrock-runtime.us-east-1.amazonaws.com/model/us.anthropic.claude-sonnet-4-20250514-v1%3A0/converse")
+    let ep = buildBedrockEndpoint("", "us-east-1", "us.anthropic.claude-haiku-5-5-v1:0", epBuf[..])
+    assert(ep == "https://bedrock-runtime.us-east-1.amazonaws.com/model/us.anthropic.claude-haiku-5-5-v1%3A0/converse")
 
     var canonBuf: [512]u8
-    let canon = sigv4CanonicalUri(b"/model/us.anthropic.claude-sonnet-4-20250514-v1%3A0/converse", canonBuf[..])
-    assert(canon.as_str() == "/model/us.anthropic.claude-sonnet-4-20250514-v1%253A0/converse")
+    let canon = sigv4CanonicalUri(b"/model/us.anthropic.claude-haiku-5-5-v1%3A0/converse", canonBuf[..])
+    assert(canon.as_str() == "/model/us.anthropic.claude-haiku-5-5-v1%253A0/converse")
 
     var hdrBuf: [4096]u8
     let (ok1, len1) = signAwsSigV4(
         "POST",
-        b"/model/us.anthropic.claude-sonnet-4-20250514-v1%3A0/converse",
+        b"/model/us.anthropic.claude-haiku-5-5-v1%3A0/converse",
         "",
         "bedrock-runtime.us-east-1.amazonaws.com",
         "us-east-1",
@@ -32,13 +35,13 @@ test "AWS SigV4 golden vectors match for Bedrock model ID, session token, and AR
     assert(ok1 && len1 > 0)
     let h1 = hdrBuf[0..len1].as_str()
     assert(str.contains(h1, "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date"))
-    assert(str.contains(h1, "Signature=5b41e10c5cd0a30b07a56cb2f52050b7d46d17bb488d2c274ee77d49e016370f"))
+    assert(str.contains(h1, "Signature=0ab2c37014d9a703c01e47ed8a3defd639637abfba65a6517a764af6111cc682"))
     assert(!str.contains(h1, "X-Amz-Security-Token:"))
 
     // 2. With STS session token in us-west-2.
     let (ok2, len2) = signAwsSigV4(
         "POST",
-        b"/model/us.anthropic.claude-sonnet-4-20250514-v1%3A0/converse",
+        b"/model/us.anthropic.claude-haiku-5-5-v1%3A0/converse",
         "",
         "bedrock-runtime.us-west-2.amazonaws.com",
         "us-west-2",
@@ -54,15 +57,15 @@ test "AWS SigV4 golden vectors match for Bedrock model ID, session token, and AR
     let h2 = hdrBuf[0..len2].as_str()
     assert(str.contains(h2, "X-Amz-Security-Token: FwoGZXIvYXdzEBYaDTestSessionToken\r\n"))
     assert(str.contains(h2, "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token"))
-    assert(str.contains(h2, "Signature=5b83d8d5bf133ab091b56e00880a3236aa0531f6651d023dba4ff80645361c19"))
+    assert(str.contains(h2, "Signature=22ae363bf22d56de3c128db0edd0f6770cea7290e491d65dccf0b9523e2b1c02"))
 
     // 3. Inference profile ARN containing both ':' and '/'.
-    let arn = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4"
+    let arn = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-5-6"
     let epArn = buildBedrockEndpoint("", "us-east-1", arn, epBuf[..])
-    assert(str.contains(epArn, "/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Ainference-profile%2Fus.anthropic.claude-sonnet-4/converse"))
+    assert(str.contains(epArn, "/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Ainference-profile%2Fus.anthropic.claude-sonnet-5-6/converse"))
     let (ok3, len3) = signAwsSigV4(
         "POST",
-        b"/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Ainference-profile%2Fus.anthropic.claude-sonnet-4/converse",
+        b"/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Ainference-profile%2Fus.anthropic.claude-sonnet-5-6/converse",
         "",
         "bedrock-runtime.us-east-1.amazonaws.com",
         "us-east-1",
@@ -75,7 +78,7 @@ test "AWS SigV4 golden vectors match for Bedrock model ID, session token, and AR
         hdrBuf[..],
     )
     assert(ok3 && len3 > 0)
-    assert(str.contains(hdrBuf[0..len3].as_str(), "Signature=2cc5fe0f27b056c6798d2a5743bd61dedcabb76937accbac80c3ce44fa02fe2c"))
+    assert(str.contains(hdrBuf[0..len3].as_str(), "Signature=489a192c4ead312c45f6abcf40228150238158e11d7d066d44c9e21b45d2f2fe"))
 
     // UTC timestamp formatting.
     var dBuf: [16]u8
@@ -127,15 +130,19 @@ test "provider URL, header, model, region, and backend validation fail closed" {
     assert(!validHeaderVal("bad\nline"))
 
     // Model, region, and backend slug validators.
-    assert(validOpenRouterModel("anthropic/claude-sonnet-4:beta"))
-    assert(validOpenRouterModel("openai/gpt-5@2025"))
+    assert(validOpenRouterModel("anthropic/claude-sonnet-5.6:beta"))
+    assert(validOpenRouterModel("openai/gpt-6.3-astra@2026"))
     assert(!validOpenRouterModel("bad model"))
-    assert(validBedrockModel("arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4"))
+    assert(validBedrockModel("arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-5-6"))
     assert(!validBedrockModel("bad$model"))
     assert(validAwsRegion("us-east-1"))
     assert(validAwsRegion("eu-central-1"))
     assert(!validAwsRegion("US_EAST_1"))
     assert(!validAwsRegion("-us-east-1"))
+    assert(validEgressGateway("openai-primary_1.0"))
+    assert(!validEgressGateway(""))
+    assert(!validEgressGateway("bad gateway"))
+    assert(!validEgressGateway("bad/gw"))
     assert(normalizeBackendFlag("claude-code") == "--claude")
     assert(normalizeBackendFlag("OPENROUTER") == "--openrouter")
     assert(normalizeBackendFlag("bedrock") == "--bedrock")
@@ -152,14 +159,18 @@ test "OpenRouter endpoint, request reasoning effort, egress envelope, and respon
     assert(buildOpenRouterEndpoint("http://evil.example.com/v1", urlBuf[..]) == "")
 
     var reqBuf: [4096]u8
-    let req = buildOpenRouterRequestBody("anthropic/claude-sonnet-4", "high", "sys", "usr", reqBuf[..])
+    let req = buildOpenRouterRequestBody("anthropic/claude-sonnet-5.6", "high", "sys", "usr", reqBuf[..])
     assert(str.contains(req.as_str(), "\"reasoning\":{\"effort\":\"high\"}"))
     assert(str.contains(req.as_str(), "\"stream\":false"))
 
-    // Egress envelope MUST NOT carry Authorization.
+    let reqMax = buildOpenRouterRequestBody("anthropic/claude-opus-5.6", "max", "sys", "usr", reqBuf[..])
+    assert(str.contains(reqMax.as_str(), "\"reasoning\":{\"effort\":\"xhigh\"}"))
+
+    // Egress envelope MUST NOT carry Authorization and emits optional gateway.
     var egBuf: [4096]u8
-    let eg = buildProviderEgressEnvelope("https://openrouter.ai/api/v1/chat/completions", "https://github.com/odvcencio/inu", "inu", req, egBuf[..])
+    let eg = buildProviderEgressEnvelopeWithGateway("https://openrouter.ai/api/v1/chat/completions", "openrouter-prod", "https://github.com/odvcencio/inu", "inu", req, egBuf[..])
     assert(eg.len > 0 && eg[eg.len - 1] == 10u8)
+    assert(str.contains(eg.as_str(), "\"gateway\":\"openrouter-prod\""))
     assert(str.contains(eg.as_str(), "\"HTTP-Referer\":\"https://github.com/odvcencio/inu\""))
     assert(!str.contains(eg.as_str(), "Authorization"))
 
@@ -252,18 +263,20 @@ test "swarm step forwards new provider backends and AWS flags cleanly" {
 
     let cfg1 = Config.{
         backend: "--bedrock",
-        driver: "us.anthropic.claude-sonnet-4-20250514-v1:0",
+        driver: "us.anthropic.claude-sonnet-5-6",
         awsRegion: "us-west-2",
         awsProfile: "work",
+        egressGateway: "bedrock-gw",
         timeout: "60000",
         workerTimeout: "0",
         tier: "1",
     }
     assert(step(&mut b, &cfg1, "/usr/local/bin/inu", &t))
     let r1 = b.String()
-    assert(str.contains(r1, "\"--bedrock\", \"us.anthropic.claude-sonnet-4-20250514-v1:0\""))
+    assert(str.contains(r1, "\"--bedrock\", \"us.anthropic.claude-sonnet-5-6\""))
     assert(str.contains(r1, "\"--aws-region\", \"us-west-2\""))
     assert(str.contains(r1, "\"--aws-profile\", \"work\""))
+    assert(str.contains(r1, "\"--egress-gateway\", \"bedrock-gw\""))
 
     // Empty driver (e.g. bare --codex) must NOT emit an empty string argument.
     b = text.NewStringBuilder(storage[..])
@@ -278,4 +291,61 @@ test "swarm step forwards new provider backends and AWS flags cleanly" {
     let r2 = b.String()
     assert(str.contains(r2, "\"--codex\", \"--timeout-ms\""))
     assert(!str.contains(r2, "\"\""))
+}
+
+test "extractAgentActionJson handles prose-wrapped JSON and rejects ambiguous or truncated replies" {
+    // Direct JSON and fenced JSON.
+    assert(extractAgentActionJson(b"{\"argv\":[\"/bin/ls\",\"-a\"]}").as_str() == "{\"argv\":[\"/bin/ls\",\"-a\"]}")
+    assert(extractAgentActionJson(b"```json\n{\"final\":\"all good\"}\n```").as_str() == "{\"final\":\"all good\"}")
+
+    // Prose before and after a single balanced JSON action object (with braces/quotes inside string).
+    let proseWrap = b"Fixing the file now...\n{\"argv\":[\"/bin/sh\",\"-c\",\"echo \\\"hi {1}\\\" > out\"]}\nDone."
+    assert(extractAgentActionJson(proseWrap).as_str() == "{\"argv\":[\"/bin/sh\",\"-c\",\"echo \\\"hi {1}\\\" > out\"]}")
+
+    // Stray unmatched brace in prose before the real JSON action object.
+    let strayBrace = b"Checking {unclosed prose: {\"final\":\"verified\"}"
+    assert(extractAgentActionJson(strayBrace).as_str() == "{\"final\":\"verified\"}")
+
+    // Reject multiple top-level JSON objects (ambiguous!).
+    assert(extractAgentActionJson(b"{\"argv\":[\"/bin/ls\"]} {\"final\":\"done\"}").len == 0)
+    assert(extractAgentActionJson(b"{\"note\":1}\n{\"argv\":[\"/bin/ls\"]}").len == 0)
+
+    // Reject multi-key ambiguous object, truncated JSON, and prose-only reply.
+    assert(extractAgentActionJson(b"{\"argv\":[\"/bin/ls\"],\"final\":\"both\"}").len == 0)
+    assert(extractAgentActionJson(b"{\"argv\":[\"/bin/cat\"").len == 0)
+    assert(extractAgentActionJson(b"I will inspect the files next.").len == 0)
+
+    // formatRejectedPreview redacts secrets and truncates long replies cleanly.
+    var prevBuf: [256]u8
+    assert(formatRejectedPreview(b"leaked ghp_1234567890abcdef", prevBuf[..]) == "[redacted: contains potential secret]")
+    assert(formatRejectedPreview(b"line1\nline2", prevBuf[..]) == "line1 line2")
+}
+
+test "rmDirRecursive cleans nested CLI cache dirs without following symlinks" {
+    var dBuf: [512]u8
+    let root = privateDir(dBuf[..])
+    assert(root.len > 0)
+    var extBuf: [512]u8
+    let extDir = privateDir(extBuf[..])
+    assert(extDir.len > 0)
+    var extFileBuf: [576]u8
+    let extFile = concat(extDir, "/keep.txt", extFileBuf[..])
+    assert((fs.write_file(extFile, b"SAFE") ?? 0usize) == 4)
+
+    var subBuf: [576]u8
+    var fBuf: [640]u8
+    var linkBuf: [640]u8
+    let sub = concat(root, "/.cache/sub", subBuf[..])
+    assert(fs.mkdir_all(sub).err == 0)
+    let f = concat(sub, "/state.json", fBuf[..])
+    assert((fs.write_file(f, b"{}") ?? 0usize) == 2)
+    let link = concat(root, "/ext-link", linkBuf[..])
+    assert(fs.symlink(extDir, link).err == 0)
+
+    rmDirRecursive(root)
+    assert(!fs.exists(root))
+    // External symlink target MUST remain untouched!
+    assert(fs.exists(extFile))
+    fs.unlink(extFile)
+    let _ = fs.rmdir(extDir)
 }

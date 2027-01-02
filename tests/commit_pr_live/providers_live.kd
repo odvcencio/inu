@@ -91,6 +91,14 @@ func maybeRunProviderCliMock(argc: usize) -> (bool, i32) uses /io/stdin:ro, /io/
         }
 
         // Record observed paths & args so host test verifies cleanup and repo isolation.
+        // Drop a nested .cache directory inside cwd to prove Inu removes it recursively.
+        var cacheDirBuf: [640]u8
+        var cacheFileBuf: [700]u8
+        let cacheDir = format(cacheDirBuf[..], "{}/.cache/claude-tmp", cwd) ?? ""
+        let _ = mkdirP(cacheDir)
+        let cacheFile = format(cacheFileBuf[..], "{}/state.json", cacheDir) ?? ""
+        let _ = writeFile(cacheFile, b"{\"tmp\":true}\n")
+
         if testRoot.len > 0 {
             var lpBuf: [640]u8
             let lp = format(lpBuf[..], "{}/codex.log", testRoot) ?? ""
@@ -159,6 +167,14 @@ func maybeRunProviderCliMock(argc: usize) -> (bool, i32) uses /io/stdin:ro, /io/
             eprintln("mock claude: cwd not an empty 0700 workspace or empty stdin")
             return (true, 96)
         }
+
+        // Drop a nested .cache directory inside cwd to prove Inu removes it recursively.
+        var cacheDirBuf: [640]u8
+        var cacheFileBuf: [700]u8
+        let cacheDir = format(cacheDirBuf[..], "{}/.cache/claude-tmp", cwd) ?? ""
+        let _ = mkdirP(cacheDir)
+        let cacheFile = format(cacheFileBuf[..], "{}/state.json", cacheDir) ?? ""
+        let _ = writeFile(cacheFile, b"{\"tmp\":true}\n")
 
         if testRoot.len > 0 {
             var lpBuf: [640]u8
@@ -567,7 +583,7 @@ func runProvidersLiveSuite() -> bool uses /proc:exec, /fs:rw, /env:ro, /clock:ro
     ]
 
     // 2a. OpenRouter `inu commit --openrouter ... --effort high --dry-run --strict`
-    let orCommitArgs = ["commit", "-C", repo, "--openrouter", "anthropic/claude-sonnet-4", "--effort", "high", "--dry-run", "--strict", "--verbose"]
+    let orCommitArgs = ["commit", "-C", repo, "--openrouter", "anthropic/claude-sonnet-5.6", "--effort", "high", "--dry-run", "--strict", "--verbose"]
     let chOr1 = proc.start(inuBin, orCommitArgs[..], orEnv[..], root, "", logOut, logOut)
     if chOr1.err != 0 { return fail("openrouter-commit", "spawn failed") }
     let cfd1 = net.accept_timeout(lfd, 5000u32)
@@ -593,7 +609,7 @@ func runProvidersLiveSuite() -> bool uses /proc:exec, /fs:rw, /env:ro, /clock:ro
     }
 
     // 2b. OpenRouter `inu pr --backend openrouter --model ...`
-    let orPrArgs = ["pr", "-C", repo, "--backend", "openrouter", "--model", "anthropic/claude-sonnet-4", "--head", "feat/pr-test", "--template=false", "--dry-run", "--strict"]
+    let orPrArgs = ["pr", "-C", repo, "--backend", "openrouter", "--model", "anthropic/claude-sonnet-5.6", "--head", "feat/pr-test", "--template=false", "--dry-run", "--strict"]
     let chOr2 = proc.start(inuBin, orPrArgs[..], orEnv[..], root, "", logOut, logOut)
     if chOr2.err != 0 { return fail("openrouter-pr", "spawn failed") }
     let cfd2 = net.accept_timeout(lfd, 5000u32)
@@ -607,17 +623,25 @@ func runProvidersLiveSuite() -> bool uses /proc:exec, /fs:rw, /env:ro, /clock:ro
         return fail("openrouter-pr-out", outOr2)
     }
 
-    // 2c. OpenRouter native agent loop (`inu -p ... --openrouter ... --json`) executing tool inside Cells!
-    let orAgentArgs = ["-p", "read demo.kd", "--openrouter", "anthropic/claude-sonnet-4", "--json"]
+    // 2c. OpenRouter native agent loop:
+    // - Verifies deterministic prompt omits ephemeral "workspace"
+    // - Verifies prose-wrapped JSON extraction ("Inspecting demo.kd...\n{argv}")
+    // - Verifies 1-turn format-correction retry on prose-only reply without journal pollution
+    let orAgentArgs = ["-p", "read demo.kd", "--openrouter", "anthropic/claude-sonnet-5.6", "--progress", "--json"]
     let chOr3 = proc.start(inuBin, orAgentArgs[..], orEnv[..], repo, "", logOut, logOut)
     if chOr3.err != 0 { return fail("openrouter-agent", "spawn failed") }
-    // Turn 1: return argv tool action.
+    // Turn 1: check prompt has NO ephemeral workspace field; return prose-wrapped argv JSON!
     let cfd3a = net.accept_timeout(lfd, 10000u32)
     if cfd3a.err != 0 { return fail("openrouter-agent-t1", "accept timeout") }
-    let (_, _, _) = readHttpRequest(cfd3a.val, httpReqBuf[..])
-    let _ = sendHttpJson(cfd3a.val, "200 OK", "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"{\\\"argv\\\":[\\\"/bin/cat\\\",\\\"demo.kd\\\"]}\"}}]}")
+    let (_, hEnd3a, tot3a) = readHttpRequest(cfd3a.val, httpReqBuf[..])
+    let turn1Body = httpReqBuf[hEnd3a..tot3a].as_str()
+    if str.contains(turn1Body, "\\\"workspace\\\":") {
+        net.close(cfd3a.val)
+        return fail("openrouter-agent-det-prompt", "ephemeral workspace leaked into host LLM prompt")
+    }
+    let _ = sendHttpJson(cfd3a.val, "200 OK", "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"Inspecting demo.kd first...\\n{\\\"argv\\\":[\\\"/bin/cat\\\",\\\"demo.kd\\\"]}\"}}]}")
     net.close(cfd3a.val)
-    // Turn 2: verify tool output from Cells arrived in prompt, return final.
+    // Turn 2a: verify tool output arrived; return prose-only text (must trigger 1-turn retry!).
     let cfd3b = net.accept_timeout(lfd, 10000u32)
     if cfd3b.err != 0 { return fail("openrouter-agent-t2", "accept timeout") }
     let (_, hEnd3b, tot3b) = readHttpRequest(cfd3b.val, httpReqBuf[..])
@@ -626,8 +650,19 @@ func runProvidersLiveSuite() -> bool uses /proc:exec, /fs:rw, /env:ro, /clock:ro
         net.close(cfd3b.val)
         return fail("openrouter-agent-cell-output", "Cells cat output missing in turn 2")
     }
-    let _ = sendHttpJson(cfd3b.val, "200 OK", "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"{\\\"final\\\":\\\"openrouter-cell-ok\\\"}\"}}]}")
+    let _ = sendHttpJson(cfd3b.val, "200 OK", "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"I checked demo.kd and saw return 77.\"}}]}")
     net.close(cfd3b.val)
+    // Turn 2b (retry): verify FORMAT CORRECTION hint arrived; return valid final JSON!
+    let cfd3c = net.accept_timeout(lfd, 10000u32)
+    if cfd3c.err != 0 { return fail("openrouter-agent-retry", "retry accept timeout") }
+    let (_, hEnd3c, tot3c) = readHttpRequest(cfd3c.val, httpReqBuf[..])
+    let retryBody = httpReqBuf[hEnd3c..tot3c].as_str()
+    if !str.contains(retryBody, "FORMAT CORRECTION") {
+        net.close(cfd3c.val)
+        return fail("openrouter-agent-retry-hint", "missing FORMAT CORRECTION on retry turn")
+    }
+    let _ = sendHttpJson(cfd3c.val, "200 OK", "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"{\\\"final\\\":\\\"openrouter-cell-ok\\\"}\"}}]}")
+    net.close(cfd3c.val)
     let (dOr3, rcOr3) = waitChild(chOr3.val, 15000)
     let outOr3 = readFileStr(logOut, provLogBuf[..])
     var wsOrBuf: [64]u8
@@ -637,11 +672,26 @@ func runProvidersLiveSuite() -> bool uses /proc:exec, /fs:rw, /env:ro, /clock:ro
         let rmOr = ["cells", "ws", "rm", wsOr]
         let _ = runInDir(root, rmOr[..], b"", auxBuf[..], &mut n)
     }
-    if !dOr3 || rcOr3 != 0 || !str.contains(outOr3, "openrouter-cell-ok") {
+    if !dOr3 || rcOr3 != 0 || !str.contains(outOr3, "openrouter-cell-ok") || !str.contains(outOr3, "rejected reply preview:") {
         return fail("openrouter-agent-out", outOr3)
     }
 
-    // 2d. OpenRouter zero-secret k8d egress.sock (NO OPENROUTER_API_KEY set!).
+    // 2c-preflight: missing OPENROUTER_API_KEY fails BEFORE creating any Cells workspace (zero orphan ws!).
+    let noKeyEnv = [pathEnv, homeEnv, stateEnv, tmpEnv, xdgEnv, rootEnv]
+    let wsListCmd = ["cells", "ws", "list"]
+    var wsBeforeN = 0usize
+    let _ = runInDir(root, wsListCmd[..], b"", auxBuf[..], &mut wsBeforeN)
+    let orNoKeyArgs = ["-p", "preflight check", "--openrouter", "anthropic/claude-sonnet-5.6", "--json"]
+    let chPre = proc.start(inuBin, orNoKeyArgs[..], noKeyEnv[..], repo, "", logOut, logOut)
+    if chPre.err != 0 { return fail("openrouter-preflight", "spawn failed") }
+    let (dPre, rcPre) = waitChild(chPre.val, 10000)
+    var wsAfterN = 0usize
+    let _ = runInDir(root, wsListCmd[..], b"", auxBuf[..], &mut wsAfterN)
+    if !dPre || rcPre != 1 || wsBeforeN != wsAfterN {
+        return fail("openrouter-preflight", "missing key leaked a Cells workspace or returned wrong rc")
+    }
+
+    // 2d. OpenRouter zero-secret k8d egress.sock with --egress-url and --egress-gateway (NO OPENROUTER_API_KEY!).
     var egSockBuf: [600]u8
     var egAddrBuf: [640]u8
     let egSock = format(egSockBuf[..], "{}/or-egress.sock", root) ?? ""
@@ -652,15 +702,16 @@ func runProvidersLiveSuite() -> bool uses /proc:exec, /fs:rw, /env:ro, /clock:ro
         net.close(efd)
         fs.unlink(egSock)
     }
-    let noKeyEnv = [pathEnv, homeEnv, stateEnv, tmpEnv, xdgEnv, rootEnv]
-    let orEgArgs = ["commit", "-C", repo, "--openrouter", "anthropic/claude-sonnet-4", "--egress-model-sock", egSock, "--dry-run", "--strict"]
+    let orEgArgs = ["commit", "-C", repo, "--openrouter", "anthropic/claude-sonnet-5.6", "--egress-model-sock", egSock, "--egress-url", "https://openrouter.example/api/v1/chat/completions", "--egress-gateway", "openrouter-gw", "--dry-run", "--strict"]
     let chOr4 = proc.start(inuBin, orEgArgs[..], noKeyEnv[..], root, "", logOut, logOut)
     if chOr4.err != 0 { return fail("openrouter-egress", "spawn failed") }
     let ec4 = net.accept_timeout(efd, 5000u32)
     if ec4.err != 0 { return fail("openrouter-egress", "accept timeout") }
     let elen4 = readSockLine(ec4.val, egressLineBuf[..])
     let env4 = egressLineBuf[0..elen4].as_str()
-    if !str.contains(env4, "https://openrouter.ai/api/v1/chat/completions") || str.contains(env4, "Authorization") || !str.contains(env4, "HTTP-Referer") {
+    if !str.contains(env4, "https://openrouter.example/api/v1/chat/completions") ||
+       !str.contains(env4, "\"gateway\":\"openrouter-gw\"") ||
+       str.contains(env4, "Authorization") || !str.contains(env4, "HTTP-Referer") {
         net.close(ec4.val)
         return fail("openrouter-egress-wire", env4)
     }
@@ -690,7 +741,7 @@ func runProvidersLiveSuite() -> bool uses /proc:exec, /fs:rw, /env:ro, /clock:ro
     let brSigEnv = [pathEnv, homeEnv, stateEnv, tmpEnv, xdgEnv, rootEnv, brEpEnv, credEnv, cfgEnv]
 
     // 3a. Native SigV4 + INI profile + STS token on `inu commit --bedrock`
-    let brCommitArgs = ["commit", "-C", repo, "--bedrock", "us.anthropic.claude-sonnet-4-20250514-v1:0", "--aws-profile", "testprof", "--dry-run", "--strict", "--verbose"]
+    let brCommitArgs = ["commit", "-C", repo, "--bedrock", "us.anthropic.claude-haiku-5-5-v1:0", "--aws-profile", "testprof", "--dry-run", "--strict", "--verbose"]
     let chBr1 = proc.start(inuBin, brCommitArgs[..], brSigEnv[..], root, "", logOut, logOut)
     if chBr1.err != 0 { return fail("bedrock-sigv4", "spawn failed") }
     let bfd1 = net.accept_timeout(lfd, 5000u32)
@@ -699,7 +750,7 @@ func runProvidersLiveSuite() -> bool uses /proc:exec, /fs:rw, /env:ro, /clock:ro
     if !okB1 { net.close(bfd1.val); return fail("bedrock-sigv4", "bad HTTP request") }
     let bHead1 = httpReqBuf[0..bhEnd1]
     let bBody1 = httpReqBuf[bhEnd1..bTot1]
-    if httpRequestTarget(bHead1) != "/model/us.anthropic.claude-sonnet-4-20250514-v1%3A0/converse" ||
+    if httpRequestTarget(bHead1) != "/model/us.anthropic.claude-haiku-5-5-v1%3A0/converse" ||
        !verifySigV4Request(bHead1, bBody1, "us-west-2", "AKIA_TEST_KEY_1234", "SUPER_SECRET_BEDROCK_KEY_9876", "STS_SESSION_TOK_5555") ||
        !str.contains(bBody1.as_str(), "\"inferenceConfig\"") {
         net.close(bfd1.val)
@@ -766,15 +817,16 @@ func runProvidersLiveSuite() -> bool uses /proc:exec, /fs:rw, /env:ro, /clock:ro
         return fail("bedrock-agent-out", outBr3)
     }
 
-    // 3d. Bedrock zero-secret k8d egress.sock
-    let brEgArgs = ["commit", "-C", repo, "--bedrock", "--aws-region", "us-east-1", "--egress-model-sock", egSock, "--dry-run", "--strict"]
+    // 3d. Bedrock zero-secret k8d egress.sock with --egress-gateway
+    let brEgArgs = ["commit", "-C", repo, "--bedrock", "--aws-region", "us-east-1", "--egress-model-sock", egSock, "--egress-gateway", "bedrock-gw", "--dry-run", "--strict"]
     let chBr4 = proc.start(inuBin, brEgArgs[..], noKeyEnv[..], root, "", logOut, logOut)
     if chBr4.err != 0 { return fail("bedrock-egress", "spawn failed") }
     let bc4 = net.accept_timeout(efd, 5000u32)
     if bc4.err != 0 { return fail("bedrock-egress", "accept timeout") }
     let blen4 = readSockLine(bc4.val, egressLineBuf[..])
     let benv4 = egressLineBuf[0..blen4].as_str()
-    if !str.contains(benv4, "https://bedrock-runtime.us-east-1.amazonaws.com/model/us.anthropic.claude-sonnet-4-20250514-v1%3A0/converse") ||
+    if !str.contains(benv4, "https://bedrock-runtime.us-east-1.amazonaws.com/model/us.anthropic.claude-sonnet-5-6/converse") ||
+       !str.contains(benv4, "\"gateway\":\"bedrock-gw\"") ||
        str.contains(benv4, "Authorization") || str.contains(benv4, "X-Amz-Security-Token") {
         net.close(bc4.val)
         return fail("bedrock-egress-wire", benv4)
@@ -851,7 +903,7 @@ func runProvidersLiveSuite() -> bool uses /proc:exec, /fs:rw, /env:ro, /clock:ro
     let claudeBinEnv = format(claudeBinEnvBuf[..], "INU_CLAUDE_BIN={}/bin/claude", root) ?? ""
     let claudeEnv = [pathEnv, homeEnv, stateEnv, tmpEnv, xdgEnv, rootEnv, claudeBinEnv]
 
-    let clCommit = ["commit", "-C", repo, "--claude-code", "claude-sonnet-4", "--effort", "xhigh", "--dry-run", "--strict", "--verbose"]
+    let clCommit = ["commit", "-C", repo, "--claude-code", "claude-sonnet-5.6", "--effort", "max", "--dry-run", "--strict", "--verbose"]
     let chCl1 = proc.start(inuBin, clCommit[..], claudeEnv[..], root, "", logOut, logOut)
     if chCl1.err != 0 { return fail("claude-commit", "spawn failed") }
     let (dCl1, rcCl1) = waitChild(chCl1.val, 10000)
@@ -860,10 +912,10 @@ func runProvidersLiveSuite() -> bool uses /proc:exec, /fs:rw, /env:ro, /clock:ro
         return fail("claude-commit-out", outCl1)
     }
     let clLog = readFileStr(format(demoBuf[..], "{}/claude.log", root) ?? "", fileBuf[..])
-    if !str.contains(clLog, "MODEL=claude-sonnet-4") || !str.contains(clLog, "EFFORT=max") || str.contains(clLog, repo) {
+    if !str.contains(clLog, "MODEL=claude-sonnet-5.6") || !str.contains(clLog, "EFFORT=max") || str.contains(clLog, repo) {
         return fail("claude-isolation-log", clLog)
     }
-    // Verify Claude temp cwd was cleaned up after exit.
+    // Verify Claude temp cwd (including nested .cache/claude-tmp dropped by CLI) was cleaned up recursively!
     var cpos = 0usize
     let cll = clLog.bytes()
     while cpos < cll.len {
@@ -876,7 +928,7 @@ func runProvidersLiveSuite() -> bool uses /proc:exec, /fs:rw, /env:ro, /clock:ro
         }
     }
 
-    let clPr = ["pr", "-C", repo, "--claude", "claude-sonnet-4", "--head", "feat/pr-test", "--template=false", "--dry-run", "--strict"]
+    let clPr = ["pr", "-C", repo, "--claude", "claude-sonnet-5.6", "--head", "feat/pr-test", "--template=false", "--dry-run", "--strict"]
     let chCl2 = proc.start(inuBin, clPr[..], claudeEnv[..], root, "", logOut, logOut)
     if chCl2.err != 0 { return fail("claude-pr", "spawn failed") }
     let (dCl2, rcCl2) = waitChild(chCl2.val, 10000)
@@ -884,7 +936,7 @@ func runProvidersLiveSuite() -> bool uses /proc:exec, /fs:rw, /env:ro, /clock:ro
         return fail("claude-pr-out", readFileStr(logOut, provLogBuf[..]))
     }
 
-    let clAgent = ["-p", "read demo.kd", "--claude", "claude-sonnet-4", "--json"]
+    let clAgent = ["-p", "read demo.kd", "--claude", "claude-sonnet-5.6", "--json"]
     let chCl3 = proc.start(inuBin, clAgent[..], claudeEnv[..], repo, "", logOut, logOut)
     if chCl3.err != 0 { return fail("claude-agent", "spawn failed") }
     let (dCl3, rcCl3) = waitChild(chCl3.val, 15000)

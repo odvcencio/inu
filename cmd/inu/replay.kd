@@ -62,6 +62,7 @@ var replayTaskStorage: [16384]u8
 var replayVerifyBuf: [1664]u8
 var replayModeBuf: [64]u8
 var replayBaseDirBuf: [512]u8
+var replayTapeBaseDirBuf: [512]u8
 var replayBaseDigBuf: [128]u8
 var replayExpDiffBuf: [65536]u8
 var replayExpWsDigBuf: [128]u8
@@ -1007,6 +1008,7 @@ func replayCommand(cfg: &Config) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs
         return failUsage("tape contains oversized verification command")
     }
     let (_, expBaseDig) = unescapeJsonStr(value(tapeData, "base_digest"), replayBaseDigBuf[..])
+    let (_, tapeBaseDir) = unescapeJsonStr(value(tapeData, "base_dir"), replayTapeBaseDirBuf[..])
     let (_, expDiff) = unescapeJsonStr(value(tapeData, "workspace_diff"), replayExpDiffBuf[..])
     let (_, expWsDig) = unescapeJsonStr(value(tapeData, "workspace_digest"), replayExpWsDigBuf[..])
     let stepsArr = value(tapeData, "steps")
@@ -1051,6 +1053,13 @@ func replayCommand(cfg: &Config) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs
         actualBaseDig = actualBaseDigBuf[..].as_str()
     }
     let baseMatch = expBaseDig.len == 0 || actualBaseDig == expBaseDig
+    if !baseMatch && cfg.baseDir.len == 0 && !fromSession {
+        if tapeBaseDir.len > 0 {
+            eprintln("inu: replay base directory '{}' does not match recorded base_digest (tape recorded base_dir '{}'); pass --dir PATH to replay against the original directory", baseDir, tapeBaseDir)
+        } else {
+            eprintln("inu: replay base directory '{}' does not match recorded base_digest; pass --dir PATH to replay against the original directory", baseDir)
+        }
+    }
 
     var dirBuf: [512]u8
     let dir = privateDir(dirBuf[..])
@@ -1076,11 +1085,14 @@ func replayCommand(cfg: &Config) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs
         fs.unlink(c.kudaBin)
     }
 
-    // Validate adapter staging before workspace creation on fork mode.
+    // Validate adapter staging & backend preflight before workspace creation on fork mode.
     if cfg.hasFromStep {
         let external = isExternalBackend(cfg.backend)
         if !external && !stageDriver(cfg.driver, c.adapter) {
             return failUsage("cannot stage executable adapter")
+        }
+        if isHostLlmBackend(cfg.backend) && !preflightBackend(cfg) {
+            return 1
         }
     }
 
@@ -1106,7 +1118,15 @@ func replayCommand(cfg: &Config) -> i32 uses /net:rw, /env:ro, /io/stdin:ro, /fs
     let probe = ["/bin/true"]
     let probeRc = execute(&c, probe[..])
     if probeRc != 0 {
-        eprintln("inu: replay cell probe failed: {}", response[0..responseLen].as_str())
+        if responseLen > 0 {
+            eprintln("inu: replay cell probe failed (exit {}): {}", probeRc, response[0..responseLen].as_str())
+        } else if c.tier == "2" && c.warm {
+            eprintln("inu: replay Tier-2 warm cell probe failed (exit {}, empty output; check ~/.cache/cells/vm/vm-pool.sock.log or pass --vm-pool-sock)", probeRc)
+        } else if c.tier == "2" {
+            eprintln("inu: replay Tier-2 cell probe failed (exit {}, empty output; check KVM access and cells doctor)", probeRc)
+        } else {
+            eprintln("inu: replay cell probe failed (exit {}, empty output; check cells doctor)", probeRc)
+        }
         cleanupReplayWorkspace(space)
         return probeRc
     }
