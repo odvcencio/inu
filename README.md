@@ -202,7 +202,18 @@ INU_PORT=8421 dist/inu-live swarm --reasoning medium
 
 ## Review and keep changes
 
-Every tool and adapter uses `cells ws run --tier=1 --min-tier=1 --network=none`. Inu has no host fallback. The supervisor, external controller and Eusocia scheduler run outside Cells. Use trusted installations on your path and keep Cells state outside the project. Workers see project files, including any secrets stored there. Tier 1 shares the host kernel.
+Every tool and adapter uses `cells ws run --tier=<1|2> --min-tier=<1|2> --network=none` (default `--tier=1`; never silently downgrading). Inu has no host fallback. The supervisor, external controller and Eusocia scheduler run outside Cells. Use trusted installations on your path and keep Cells state outside the project. Workers see project files, including any secrets stored there. Tier 1 shares the host kernel; `--tier=2 --warm` runs inside isolated KVM microVMs via `cells-vm-zygote`.
+
+## Tier-2 Warm KVM, Zero-Secret Egress & Time-Travel Replay (v0.6)
+
+- **Tier-2 Warm KVM**: Pass `--tier=2 --warm [--vm-pool-sock PATH] [--kuda]` to `run`, `plan`, `review`, `chat`, `execute`, `resume`, `swarm` (forwarded into `--emit` recipes), or `replay`. `--network=none` remains strictly enforced on every cell invocation.
+- **Airgapped Capability & Zero-Secret L7 Egress**:
+  - Pass `--factotum-sock PATH` and `--egress-sock PATH` (validated `S_IFSOCK` fail-closed) to forward capability bridges into `cells ws run`.
+  - Pass `--local MODEL --egress-model-sock PATH --egress-url URL` (or `--egress-sock PATH --egress-url URL`) so Inu sends LLM requests over `k8d`'s `egress.sock` AF_UNIX protocol (`{"method":"POST","url":"...","headers":{...},"cost_micros":0,"body":"..."}\n` -> `<status>\n<body>` + EOF). Host Vault/Factotum injects API keys out-of-band and enforces micro-USD budgets (`402 EUS5101`) so zero credentials enter Inu or the cell.
+- **Deterministic Tape Export & Time-Travel Replay**:
+  - `inu tape export SESSION [-o FILE]` exports an `inu.tape/v1` deterministic JSON tape containing the assignment, base `TreeDigest`, `base_files`, model decisions, recorded steps (`argv`/`kuda`, exit codes, outputs, SHA-256 digests), final answer, `workspace_diff`, and `workspace_digest`.
+  - `inu replay SESSION-OR-TAPE [--tier=1|2] [--warm] [--json]` re-executes recorded steps offline in a fresh isolated CoW cell with zero LLM calls and reports exact match (exit `0`) or first divergence (exit `1`).
+  - `inu replay SESSION-OR-TAPE --from-step N [--override-prompt TEXT] [--local M | --model P | --harness P | --stdio]` replays steps `0..N-1` offline to reconstruct exact workspace state at step `N`, then forks live execution from step `N` onward.
 
 1. Run `cells ws diff WORKSPACE` to review changed paths. Substitute the workspace from the result.
 2. Inspect specific files with `cells ws run --tier=1 --min-tier=1 --network=none WORKSPACE -- /bin/cat FILE`.

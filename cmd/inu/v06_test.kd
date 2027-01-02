@@ -1,0 +1,318 @@
+pkg main
+
+import (
+    std.text
+)
+
+func argContains(args: []str, needle: str) -> bool {
+    for a in args {
+        if a == needle {
+            return true
+        }
+    }
+    return false
+}
+
+func argPair(args: []str, flag: str, val: str) -> bool {
+    if args.len < 2 {
+        return false
+    }
+    for i in 0..args.len - 1 {
+        if args[i] == flag && args[i + 1] == val {
+            return true
+        }
+    }
+    return false
+}
+
+test "buildCellsRunArgs enforces min-tier and network=none for Tier-1 and Tier-2 warm KVM" {
+    var out: [64]str
+    let cmd = ["/bin/ls", "-a"]
+
+    // Tier-1 default: never downgrades, enforces --network=none, mounts --ro when staged.
+    let c1 = Cell.{
+        name: "inu123456789012oak",
+        dir: "/tmp/inu123456789012",
+        adapter: "/tmp/inu123456789012/adapter",
+        request: "/tmp/inu123456789012/request",
+        agent: "INU_AGENT=oak",
+        timeout: "60000",
+        tier: "1",
+    }
+    let n1 = buildCellsRunArgs(&c1, cmd[..], true, false, out[..])
+    let a1 = out[0..n1]
+    assert(argContains(a1, "--tier=1"))
+    assert(argContains(a1, "--min-tier=1"))
+    assert(argContains(a1, "--network=none"))
+    assert(argPair(a1, "--ro", "/tmp/inu123456789012"))
+    assert(!argContains(a1, "--warm"))
+    assert(!argContains(a1, "--kuda"))
+
+    // Tier-2 warm KVM with capability bridges and Kuda toolchain.
+    let c2 = Cell.{
+        name: "inu123456789012birch",
+        dir: "/tmp/inu123456789012",
+        adapter: "/tmp/inu123456789012/adapter",
+        request: "/tmp/inu123456789012/request",
+        agent: "INU_AGENT=birch",
+        timeout: "120000",
+        tier: "2",
+        warm: true,
+        vmPoolSock: "/tmp/vm-pool.sock",
+        kuda: true,
+        factotumSock: "/tmp/factotum.sock",
+        egressSock: "/tmp/egress.sock",
+    }
+    let n2 = buildCellsRunArgs(&c2, cmd[..], true, false, out[..])
+    let a2 = out[0..n2]
+    assert(argContains(a2, "--tier=2"))
+    assert(argContains(a2, "--min-tier=2"))
+    assert(argContains(a2, "--network=none"))
+    assert(argContains(a2, "--warm"))
+    assert(argPair(a2, "--vm-pool-sock", "/tmp/vm-pool.sock"))
+    assert(argContains(a2, "--kuda"))
+    assert(argPair(a2, "--factotum-sock", "/tmp/factotum.sock"))
+    assert(argPair(a2, "--egress-sock", "/tmp/egress.sock"))
+    assert(!argContains(a2, "--ro"))
+
+    // extraKuda injects --kuda even when c1.kuda is false.
+    let n3 = buildCellsRunArgs(&c1, cmd[..], false, true, out[..])
+    assert(argContains(out[0..n3], "--kuda"))
+    assert(argContains(out[0..n3], "--network=none"))
+}
+
+test "swarm step forwards Tier-2 warm KVM, capability sockets and egress URL into recipe" {
+    var storage: [4096]u8
+    var b = text.NewStringBuilder(storage[..])
+    let t = Task.{ name: "cedar", prompt: "inspect code" }
+
+    // Default Tier-1 recipe omits Tier-2 flags for backward compatibility.
+    let cfg1 = Config.{
+        backend: "--local",
+        driver: "my-model",
+        timeout: "3600000",
+        workerTimeout: "0",
+        tier: "1",
+    }
+    assert(step(&mut b, &cfg1, "/usr/local/bin/inu", &t))
+    let r1 = b.String()
+    assert(!str.contains(r1, "--tier"))
+    assert(!str.contains(r1, "--warm"))
+    assert(!str.contains(r1, "--kuda"))
+
+    // Tier-2 warm + sockets + egress-url forwarded cleanly.
+    b = text.NewStringBuilder(storage[..])
+    let cfg2 = Config.{
+        backend: "--local",
+        driver: "gpt-4o",
+        timeout: "60000",
+        workerTimeout: "30000",
+        tier: "2",
+        warm: true,
+        vmPoolSock: "/tmp/pool.sock",
+        kuda: true,
+        factotumSock: "/tmp/fact.sock",
+        egressSock: "/tmp/egr.sock",
+        egressModelSock: "/tmp/model.sock",
+        egressUrl: "https://api.openai.com/v1/chat/completions",
+    }
+    assert(step(&mut b, &cfg2, "/usr/local/bin/inu", &t))
+    let r2 = b.String()
+    assert(str.contains(r2, "\"--tier\", \"2\""))
+    assert(str.contains(r2, "\"--warm\""))
+    assert(str.contains(r2, "\"--vm-pool-sock\", \"/tmp/pool.sock\""))
+    assert(str.contains(r2, "\"--kuda\""))
+    assert(str.contains(r2, "\"--factotum-sock\", \"/tmp/fact.sock\""))
+    assert(str.contains(r2, "\"--egress-sock\", \"/tmp/egr.sock\""))
+    assert(str.contains(r2, "\"--egress-model-sock\", \"/tmp/model.sock\""))
+    assert(str.contains(r2, "\"--egress-url\", \"https://api.openai.com/v1/chat/completions\""))
+}
+
+test "S_IFSOCK validation fails closed on non-sockets and accepts live AF_UNIX sockets" {
+    assert(!validSocketPathSyntax("relative.sock"))
+    assert(!validSocketPathSyntax("/tmp/bad,comma.sock"))
+    assert(!validSocketPathSyntax("/tmp/bad\"quote.sock"))
+    assert(!validSocketPathSyntax("/tmp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.sock"))
+    assert(validSocketPathSyntax("/tmp/good.sock"))
+
+    var dirBuf: [512]u8
+    let dir = privateDir(dirBuf[..])
+    assert(dir.len > 0)
+    defer {
+        let _ = fs.rmdir(dir)
+    }
+    var regBuf: [512]u8
+    var sockBuf: [512]u8
+    var missBuf: [512]u8
+    let reg = concat(dir, "/regular", regBuf[..])
+    let sock = concat(dir, "/live.sock", sockBuf[..])
+    let miss = concat(dir, "/missing.sock", missBuf[..])
+    let _ = fs.write_file(reg, b"not a socket")
+    defer fs.unlink(reg)
+
+    // Regular file, directory, and nonexistent path must all fail validUnixSocket.
+    assert(!validUnixSocket(reg))
+    assert(!validUnixSocket(dir))
+    assert(!validUnixSocket(miss))
+    // validPoolSocket rejects existing non-sockets, accepts missing valid path.
+    assert(!validPoolSocket(reg))
+    assert(!validPoolSocket(dir))
+    assert(validPoolSocket(miss))
+
+    // Bind a real AF_UNIX listening socket and verify S_IFSOCK succeeds.
+    var uaddrBuf: [128]u8
+    let uaddr = concat("unix:", sock, uaddrBuf[..])
+    let lfd = net.listen(uaddr) ?? -1i32
+    assert(lfd >= 0)
+    defer {
+        net.close(lfd)
+        fs.unlink(sock)
+    }
+    assert(validUnixSocket(sock))
+    assert(validPoolSocket(sock))
+}
+
+test "egress URL validation, zero-secret wire envelope and response parser" {
+    assert(validEgressUrl("https://api.openai.com/v1/chat/completions"))
+    assert(validEgressUrl("https://api.anthropic.com/v1/messages"))
+    assert(validEgressUrl("http://127.0.0.1:8080/v1/chat/completions"))
+    assert(!validEgressUrl("ftp://example.com/v1"))
+    assert(!validEgressUrl("file:///etc/passwd"))
+    assert(!validEgressUrl("https:///missing-host"))
+    assert(!validEgressUrl("https://api.openai.com/v1/chat\nInjected: 1"))
+    assert(!validEgressUrl("https://api.openai.com/v1/chat \"bad\""))
+    assert(!validEgressUrl("https://api.openai.com/$SECRET"))
+
+    assert(isAnthropicMessagesUrl("https://api.anthropic.com/v1/messages"))
+    assert(!isAnthropicMessagesUrl("https://api.openai.com/v1/chat/completions"))
+
+    // OpenAI wire envelope: single line + trailing newline, zero secret headers.
+    var wire: [2048]u8
+    let envOpenAI = buildEgressEnvelope("https://api.openai.com/v1/chat/completions", b"{\"model\":\"gpt-4o\",\"messages\":[]}", false, wire[..])
+    assert(envOpenAI.len > 0 && envOpenAI[envOpenAI.len - 1] == 10u8)
+    let envStr = envOpenAI[0..envOpenAI.len - 1].as_str()
+    assert(value(envOpenAI[0..envOpenAI.len - 1], "method").as_str() == "\"POST\"")
+    assert(value(envOpenAI[0..envOpenAI.len - 1], "url").as_str() == "\"https://api.openai.com/v1/chat/completions\"")
+    assert(value(envOpenAI[0..envOpenAI.len - 1], "cost_micros").as_str() == "0")
+    assert(str.contains(envStr, "\"Content-Type\":\"application/json\""))
+    assert(!str.contains(envStr, "Authorization"))
+    assert(!str.contains(envStr, "x-api-key"))
+    assert(!str.contains(envStr, "Bearer"))
+
+    // Anthropic wire envelope adds anthropic-version, still zero secrets.
+    let envAnth = buildEgressEnvelope("https://api.anthropic.com/v1/messages", b"{\"model\":\"claude\"}", true, wire[..])
+    assert(str.contains(envAnth.as_str(), "\"anthropic-version\":\"2023-06-01\""))
+    assert(!str.contains(envAnth.as_str(), "x-api-key"))
+
+    // Response parsing: <status>\n<body>
+    var st = 0i32
+    let okBody = parseEgressResponse(b"200\n{\"choices\":[]}", &mut st)
+    assert(st == 200 && okBody.as_str() == "{\"choices\":[]}")
+    let budgetBody = parseEgressResponse(b"402\n{\"error\":\"EUS5101\"}", &mut st)
+    assert(st == 402 && budgetBody.as_str() == "{\"error\":\"EUS5101\"}")
+    let _ = parseEgressResponse(b"notanumber\n{}", &mut st)
+    assert(st == 0)
+    let _ = parseEgressResponse(b"200", &mut st)
+    assert(st == 0)
+    let _ = parseEgressResponse(b"99\n{}", &mut st)
+    assert(st == 0)
+
+    // Anthropic reply parsing: accepts end_turn text block, rejects max_tokens truncation.
+    let cfg = Config.{ backend: "--local", driver: "claude-sonnet" }
+    assert(parseAnthropicReply(&cfg, b"{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"{\\\"final\\\":\\\"ok\\\"}\"}]}"))
+    assert(response[0..responseLen].as_str() == "{\"final\":\"ok\"}")
+    assert(!parseAnthropicReply(&cfg, b"{\"stop_reason\":\"max_tokens\",\"content\":[{\"type\":\"text\",\"text\":\"{\\\"final\\\":\\\"cut\\\"}\"}]}"))
+    assert(!parseAnthropicReply(&cfg, b"{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"text\",\"text\":\"b\"}]}"))
+}
+
+test "splitEqFlag and guestSystemBinary helpers" {
+    let (k1, v1, e1) = splitEqFlag("--tier=2")
+    assert(e1 && k1 == "--tier" && v1 == "2")
+    let (k2, v2, e2) = splitEqFlag("--warm")
+    assert(!e2 && k2 == "--warm" && v2 == "")
+    let (k3, v3, e3) = splitEqFlag("-p")
+    assert(!e3 && k3 == "-p" && v3 == "")
+
+    var gbuf: [64]u8
+    assert(guestSystemBinary("/bin/cat", gbuf[..]) == "/bin/cat")
+    assert(guestSystemBinary("/usr/bin/cat", gbuf[..]) == "/bin/cat")
+    assert(guestSystemBinary("/tmp/custom", gbuf[..]) == "")
+}
+
+test "computeTreeDigest is deterministic across creation order and ignores .git" {
+    var d1Buf: [512]u8
+    var d2Buf: [512]u8
+    let d1 = privateDir(d1Buf[..])
+    let d2 = privateDir(d2Buf[..])
+    assert(d1.len > 0 && d2.len > 0)
+    var p1: [600]u8
+    var p2: [600]u8
+    var p3: [600]u8
+    var p4: [600]u8
+    var gdir: [600]u8
+    var gfile: [600]u8
+    let f1a = concat(d1, "/a.txt", p1[..])
+    let f1b = concat(d1, "/b.txt", p2[..])
+    let f2b = concat(d2, "/b.txt", p3[..])
+    let f2a = concat(d2, "/a.txt", p4[..])
+    let gitd = concat(d1, "/.git", gdir[..])
+    let gitf = concat(d1, "/.git/HEAD", gfile[..])
+
+    let _ = fs.write_file(f1a, b"alpha\n")
+    let _ = fs.write_file(f1b, b"beta\n")
+    let _ = fs.mkdir_all(gitd)
+    let _ = fs.write_file(gitf, b"ref: refs/heads/main\n")
+
+    // Create files in reverse order in d2, without .git.
+    let _ = fs.write_file(f2b, b"beta\n")
+    let _ = fs.write_file(f2a, b"alpha\n")
+
+    defer {
+        fs.unlink(gitf)
+        let _ = fs.rmdir(gitd)
+        fs.unlink(f1a)
+        fs.unlink(f1b)
+        fs.unlink(f2a)
+        fs.unlink(f2b)
+        let _ = fs.rmdir(d1)
+        let _ = fs.rmdir(d2)
+    }
+
+    var hex1: [64]u8
+    var hex2: [64]u8
+    var files1: [2048]u8
+    var files2: [2048]u8
+    var fl1 = 0usize
+    var fl2 = 0usize
+    assert(computeTreeDigest(d1, hex1[..], files1[..], &mut fl1))
+    assert(computeTreeDigest(d2, hex2[..], files2[..], &mut fl2))
+    assert(hex1[..].as_str() == hex2[..].as_str())
+    assert(files1[0..fl1].as_str() == files2[0..fl2].as_str())
+    assert(str.contains(files1[0..fl1].as_str(), "\"path\":\"a.txt\""))
+    assert(!str.contains(files1[0..fl1].as_str(), ".git"))
+
+    // Mutating one file changes the TreeDigest deterministically.
+    let _ = fs.write_file(f2b, b"gamma\n")
+    var hex3: [64]u8
+    var fl3 = 0usize
+    assert(computeTreeDigest(d2, hex3[..], files2[..], &mut fl3))
+    assert(hex3[..].as_str() != hex1[..].as_str())
+}
+
+test "safeRelPath and decodeStepArgv reject path traversal and relative executables" {
+    assert(safeRelPath(b"change"))
+    assert(safeRelPath(b"src/main.kd"))
+    assert(!safeRelPath(b""))
+    assert(!safeRelPath(b"/etc/passwd"))
+    assert(!safeRelPath(b"../escape"))
+    assert(!safeRelPath(b"a/../b"))
+    assert(!safeRelPath(b"a/./b"))
+
+    var args: [24]str
+    assert(decodeStepArgv(b"[\"/bin/cat\",\"input\"]", args[..]) == 2)
+    assert(args[0] == "/bin/cat" && args[1] == "input")
+    assert(decodeStepArgv(b"[\"cat\",\"input\"]", args[..]) == -1)
+    assert(decodeStepArgv(b"[]", args[..]) == -1)
+    assert(decodeStepArgv(b"[\"/bin/echo\",\"\"]", args[..]) == 2)
+    assert(args[1] == "")
+}

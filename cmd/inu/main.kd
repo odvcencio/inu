@@ -29,6 +29,19 @@ struct Config {
     intent: str,
     verification: str,
     implementation: bool,
+    tier: str,
+    warm: bool,
+    vmPoolSock: str,
+    kuda: bool,
+    factotumSock: str,
+    egressSock: str,
+    egressModelSock: str,
+    egressUrl: str,
+    replayTarget: str,
+    hasFromStep: bool,
+    fromStep: u64,
+    overridePrompt: str,
+    baseDir: str,
 }
 
 struct Task {
@@ -47,23 +60,33 @@ func usage() uses /io/stdout:wo {
     println("""
         Inu (β&)   A Kuda coding agent for Cells and Eusocia
 
-        inu [-p TEXT] [--local MODEL | --harness PATH | --model PATH] [--json]
+        inu [-p TEXT] [--local MODEL | --harness PATH | --model PATH] [--tier=1|2] [--warm] [--json]
         inu assign NAME [-p TEXT] [--after NAME]
-        inu run [--local MODEL | --harness PATH | --model PATH] [--json]
+        inu run [--local MODEL | --harness PATH | --model PATH] [--tier=1|2] [--warm] [--json]
         inu run --stdio
-        inu chat [--local MODEL | --model PATH]
-        inu plan|review -p TEXT [--local MODEL | --stdio]
-        inu execute ID [--local MODEL | --model PATH | --stdio]
-        inu resume ID [-p FOLLOWUP] [--local MODEL | --model PATH | --stdio]
+        inu chat [--local MODEL | --model PATH] [--tier=1|2] [--warm]
+        inu plan|review -p TEXT [--local MODEL | --stdio] [--tier=1|2] [--warm]
+        inu execute ID [--local MODEL | --model PATH | --stdio] [--tier=1|2] [--warm]
+        inu resume ID [-p FOLLOWUP] [--local MODEL | --model PATH | --stdio] [--tier=1|2] [--warm]
         inu session list | session status ID | session export ID | session trace ID
+        inu tape export ID [-o FILE]
+        inu replay TARGET [--from-step N] [--override-prompt TEXT] [--dir PATH] [--tier=1|2] [--warm] [--json]
         inu doctor | info
-        inu swarm [--local MODEL | --harness PATH | --model PATH] [--concurrency N] [--emit]
+        inu swarm [--local MODEL | --harness PATH | --model PATH] [--tier=1|2] [--warm] [--concurrency N] [--emit]
 
         Omit -p to read a prompt from stdin. Assign writes one JSON line.
         Run reads one assignment. Swarm reads a batch of assignments.
         Use --emit to print the Eusocia recipe without starting workers.
 
-        --local uses chat completions on 127.0.0.1 (INU_PORT, default 11434).
+        --tier=1|2 selects Cells isolation tier (default 1; sets --min-tier=N, never downgrades).
+        --warm enables warm Tier-2 KVM microVMs via cells-vm-zygote (requires --tier=2).
+        --vm-pool-sock PATH selects an explicit warm KVM pool socket (implies --warm).
+        --kuda mounts the host Kuda toolchain read-only into the cell.
+        --factotum-sock PATH forwards a validated Unix domain socket to cells ws run.
+        --egress-sock PATH forwards a validated Unix domain socket to cells ws run.
+        --egress-model-sock PATH routes --local LLM calls over a k8d egress.sock Unix socket.
+        --egress-url URL sets the upstream LLM endpoint sent over --egress-model-sock or --egress-sock.
+        --local uses chat completions on 127.0.0.1 (INU_PORT, default 11434) unless --egress-url is set.
         --coordinator PATH calls a trusted host program with worker events.
         --peer IP:PORT sends --local requests to an explicit tailnet IPv4 peer.
         --reasoning auto|low|medium|high|xhigh enables local model reasoning.
@@ -81,6 +104,8 @@ func usage() uses /io/stdout:wo {
         --concurrency N runs up to N independent swarm workers at once (1 to 32, default 4).
         --verify COMMAND requires a successful check inside the cell before finishing.
         --ack-pending resumes after inspecting a tool with an unknown outcome.
+        --from-step N replays steps 0..N-1 offline then forks to a live backend from step N.
+        --override-prompt TEXT supplies a new prompt when forking with --from-step N.
         """)
 }
 
@@ -163,11 +188,26 @@ func parseTask(line: []u8, mut storage: []mut u8) -> Task {
     return t
 }
 
+// Split --key=value into (key, value, true), or (arg, "", false) when no '=' is present.
+func splitEqFlag(arg: str) -> (str, str, bool) {
+    let b = arg.bytes()
+    if b.len < 3 || b[0] != 45u8 || b[1] != 45u8 {
+        return (arg, "", false)
+    }
+    for i in 2..b.len {
+        if b[i] == 61u8 {
+            return (b[0..i].as_str(), b[i + 1..b.len].as_str(), true)
+        }
+    }
+    return (arg, "", false)
+}
+
 func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /proc:exec, /fs:rw, /env:ro {
     let argc = os.argc()
     var i = 1usize
-    var cfg = Config.{ mode: "prompt", backend: "--harness", timeout: "3600000", workerTimeout: "0" }
+    var cfg = Config.{ mode: "prompt", backend: "--harness", timeout: "3600000", workerTimeout: "0", tier: "1" }
     var t = Task.{ name: "inu" }
+    var tierSet = false
     if i < argc {
         let arg = os.argv(i)
         if arg == "--help" || arg == "help" || arg == "-h" {
@@ -175,14 +215,14 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
             return 0
         }
         if arg == "--version" {
-            println("inu 0.5.1")
+            println("inu 0.6.0")
             return 0
         }
         if arg == "doctor" {
             return doctor()
         }
         if arg == "info" {
-            println("inu 0.5.1   Cells tier 1   network none   tool budget off   session deadline off")
+            println("inu 0.6.0   Cells tier 1|2   network none   tool budget off   session deadline off")
             println("session root {}", stateDir())
             return 0
         }
@@ -192,6 +232,18 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
         }
         if arg == "session" {
             return sessions(argc)
+        }
+        if arg == "tape" {
+            return tapeCommand(argc)
+        }
+        if arg == "replay" {
+            if argc < 3 {
+                return failUsage("expected a session ID or tape file")
+            }
+            cfg.mode = "replay"
+            cfg.backend = ""
+            cfg.replayTarget = os.argv(2)
+            i = 3
         }
         if arg == "resume" || arg == "execute" {
             if argc < 3 {
@@ -222,44 +274,91 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
         }
     }
     while i < argc {
-        let flag = os.argv(i)
+        let rawFlag = os.argv(i)
         i += 1
-        if flag == "--trace" && cfg.mode != "assign" && !cfg.trace {
-            cfg.trace = true
-            continue
+        let (flag, eqVal, hasEq) = splitEqFlag(rawFlag)
+        if !hasEq {
+            if flag == "--trace" && cfg.mode != "assign" && !cfg.trace {
+                cfg.trace = true
+                continue
+            }
+            if flag == "--progress" && cfg.mode != "assign" {
+                cfg.progress = true
+                continue
+            }
+            if flag == "--warm" && cfg.mode != "assign" {
+                cfg.warm = true
+                continue
+            }
+            if flag == "--kuda" && cfg.mode != "assign" {
+                cfg.kuda = true
+                continue
+            }
+            if flag == "--ack-pending" && cfg.mode == "resume" {
+                cfg.ack = true
+                continue
+            }
+            if flag == "--stdio" && (cfg.mode == "run" || cfg.mode == "resume" || cfg.mode == "replay" || cfg.intent.len > 0) && cfg.driver.len == 0 && cfg.ticket.len == 0 {
+                cfg.backend = "--stdio"
+                cfg.report = true
+                continue
+            }
+            if flag == "--emit" && cfg.mode == "swarm" {
+                cfg.emit = true
+                continue
+            }
+            if flag == "--json" && cfg.mode != "assign" && cfg.mode != "swarm" {
+                cfg.report = true
+                continue
+            }
         }
-        if flag == "--progress" && cfg.mode != "assign" {
-            cfg.progress = true
-            continue
-        }
-        if flag == "--ack-pending" && cfg.mode == "resume" {
-            cfg.ack = true
-            continue
-        }
-        if flag == "--stdio" && (cfg.mode == "run" || cfg.mode == "resume" || cfg.intent.len > 0) && cfg.driver.len == 0 && cfg.ticket.len == 0 {
-            cfg.backend = "--stdio"
-            cfg.report = true
-            continue
-        }
-        if flag == "--emit" && cfg.mode == "swarm" {
-            cfg.emit = true
-            continue
-        }
-        if flag == "--json" && cfg.mode != "assign" && cfg.mode != "swarm" {
-            cfg.report = true
-            continue
-        }
-        if i >= argc || os.argv(i).len == 0 {
+        var v = eqVal
+        if !hasEq {
+            if i >= argc || os.argv(i).len == 0 {
+                return failUsage("unknown or incomplete option. See inu --help")
+            }
+            v = os.argv(i)
+            i += 1
+        } else if v.len == 0 {
             return failUsage("unknown or incomplete option. See inu --help")
         }
-        let v = os.argv(i)
-        i += 1
-        if flag == "--coordinator" && cfg.coordinator.len == 0 && (cfg.mode == "swarm" || cfg.mode == "run" || cfg.mode == "resume") {
+        if flag == "--tier" && cfg.mode != "assign" && !tierSet {
+            if v != "1" && v != "2" {
+                return failUsage("expected --tier=1 or --tier=2")
+            }
+            cfg.tier = v
+            tierSet = true
+        } else if flag == "--vm-pool-sock" && cfg.mode != "assign" && cfg.vmPoolSock.len == 0 {
+            cfg.vmPoolSock = v
+            cfg.warm = true
+        } else if flag == "--factotum-sock" && cfg.mode != "assign" && cfg.factotumSock.len == 0 {
+            cfg.factotumSock = v
+        } else if flag == "--egress-sock" && cfg.mode != "assign" && cfg.egressSock.len == 0 {
+            cfg.egressSock = v
+        } else if flag == "--egress-model-sock" && cfg.mode != "assign" && cfg.egressModelSock.len == 0 {
+            cfg.egressModelSock = v
+        } else if flag == "--egress-url" && cfg.mode != "assign" && cfg.egressUrl.len == 0 {
+            cfg.egressUrl = v
+        } else if flag == "--from-step" && cfg.mode == "replay" && !cfg.hasFromStep {
+            let k = json.ReadU64(v.bytes()) ?? 0u64
+            if !digitsOnly(v) || (k == 0 && v != "0") {
+                return failUsage("expected a nonnegative step index for --from-step")
+            }
+            cfg.hasFromStep = true
+            cfg.fromStep = k
+        } else if flag == "--override-prompt" && cfg.mode == "replay" && cfg.overridePrompt.len == 0 {
+            if v.len > 8192 || text.TrimAscii(v.bytes()).len == 0 || !text.ValidUTF8(v.bytes()) {
+                return failUsage("invalid --override-prompt")
+            }
+            cfg.overridePrompt = v
+        } else if flag == "--dir" && cfg.mode == "replay" && cfg.baseDir.len == 0 {
+            cfg.baseDir = v
+        } else if flag == "--coordinator" && cfg.coordinator.len == 0 && (cfg.mode == "swarm" || cfg.mode == "run" || cfg.mode == "resume" || cfg.mode == "replay") {
             if !safePath(v) || !fs.exists(v) {
                 return failUsage("expected an absolute path to a trusted coordinator")
             }
             cfg.coordinator = v
-        } else if flag == "--verify" && (cfg.mode == "run" || cfg.mode == "resume" || cfg.mode == "prompt") && cfg.intent.len == 0 && cfg.verification.len == 0 {
+        } else if flag == "--verify" && (cfg.mode == "run" || cfg.mode == "resume" || cfg.mode == "prompt" || cfg.mode == "replay") && cfg.intent.len == 0 && cfg.verification.len == 0 {
             if v.len > 1600 {
                 return failUsage("verification command too long")
             }
@@ -316,6 +415,61 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
             return failUsage("invalid or repeated option. See inu --help")
         }
     }
+
+    // Fail-closed validation of Tier-2 warm KVM & capability/egress sockets.
+    if (cfg.warm || cfg.vmPoolSock.len > 0) && cfg.tier != "2" {
+        return failUsage("--warm and --vm-pool-sock require --tier=2")
+    }
+    if cfg.vmPoolSock.len > 0 && !validPoolSocket(cfg.vmPoolSock) {
+        return failUsage("--vm-pool-sock must be a valid Unix socket path (max 107 bytes, S_IFSOCK if present)")
+    }
+    if cfg.factotumSock.len > 0 && !validUnixSocket(cfg.factotumSock) {
+        return failUsage("--factotum-sock must be an existing Unix domain socket (S_IFSOCK)")
+    }
+    if cfg.egressSock.len > 0 && !validUnixSocket(cfg.egressSock) {
+        return failUsage("--egress-sock must be an existing Unix domain socket (S_IFSOCK)")
+    }
+    if cfg.egressModelSock.len > 0 && !validUnixSocket(cfg.egressModelSock) {
+        return failUsage("--egress-model-sock must be an existing Unix domain socket (S_IFSOCK)")
+    }
+    if cfg.egressUrl.len > 0 {
+        if !validEgressUrl(cfg.egressUrl) {
+            return failUsage("--egress-url must be a valid http:// or https:// URL")
+        }
+        if cfg.backend != "--local" {
+            return failUsage("--egress-url requires --local MODEL")
+        }
+        if cfg.egressModelSock.len == 0 && cfg.egressSock.len == 0 {
+            return failUsage("--egress-url requires --egress-model-sock or --egress-sock")
+        }
+        if cfg.peer.len > 0 {
+            return failUsage("--egress-url cannot be combined with --peer")
+        }
+    } else if cfg.egressModelSock.len > 0 {
+        return failUsage("--egress-model-sock requires --egress-url and --local MODEL")
+    }
+
+    if cfg.mode == "replay" {
+        if cfg.overridePrompt.len > 0 && !cfg.hasFromStep {
+            return failUsage("--override-prompt requires --from-step N")
+        }
+        if !cfg.hasFromStep {
+            if cfg.backend.len > 0 || cfg.driver.len > 0 || cfg.coordinator.len > 0 || cfg.verification.len > 0 || cfg.effort.len > 0 || cfg.peer.len > 0 || cfg.egressUrl.len > 0 || cfg.egressModelSock.len > 0 || cfg.trace {
+                return failUsage("offline replay makes zero LLM calls; pass --from-step N to fork to a live backend")
+            }
+            return replayCommand(&cfg)
+        }
+        if cfg.backend.len == 0 {
+            let envHarness = os.env("INU_HARNESS") ?? ""
+            if envHarness.len > 0 {
+                cfg.backend = "--harness"
+                cfg.driver = envHarness
+            } else {
+                return failUsage("--from-step requires --local MODEL, --model PATH, --harness PATH or --stdio")
+            }
+        }
+    }
+
     if cfg.trace && !glimmer(&cfg) {
         return failUsage("--trace requires the native Glimmer model with --local")
     }
@@ -345,6 +499,9 @@ func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /pr
         if !safePath(cfg.driver) || !fs.exists(cfg.driver) {
             return failUsage("set --local MODEL, --harness PATH or --model PATH")
         }
+    }
+    if cfg.mode == "replay" {
+        return replayCommand(&cfg)
     }
     if cfg.mode == "chat" {
         return chat(&cfg)

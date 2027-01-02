@@ -22,6 +22,8 @@ var modeBuf: [800]u8
 
 var verifyBuf: [800]u8
 
+var baseBuf: [800]u8
+
 var verifySaved: [1601]u8
 
 var modeSaved: [32]u8
@@ -29,6 +31,8 @@ var modeSaved: [32]u8
 var modePath: str
 
 var verifyPath: str
+
+var basePath: str
 
 var traceBuf: [800]u8
 
@@ -85,8 +89,81 @@ func sessionPaths(space: str) -> bool uses /env:ro {
     lockPath = concat(b.String(), "/inu.owner", lockBuf[..])
     modePath = concat(b.String(), "/inu.mode", modeBuf[..])
     verifyPath = concat(b.String(), "/inu.verify", verifyBuf[..])
+    basePath = concat(b.String(), "/inu.base", baseBuf[..])
     pending = concat(b.String(), "/inu.pending", pendingBuf[..])
     return true
+}
+
+func saveBaseMeta(baseDir: str, digestHex: str) -> bool uses /fs:rw {
+    var buf: [2048]u8
+    var w = json.JsonInit(buf.len)
+    json.ObjBegin(&mut w, buf[..])
+    field(&mut w, buf[..], "base_dir", baseDir)
+    field(&mut w, buf[..], "base_digest", digestHex)
+    json.ObjEnd(&mut w, buf[..])
+    let encoded = json.JsonText(&w, buf[..]) ?? b""
+    if encoded.len == 0 {
+        return false
+    }
+    return (fs.write_file(basePath, encoded) ?? 0usize) == encoded.len
+}
+
+func readCellsMetaBase(space: str, mut dst: []mut u8) -> str uses /env:ro, /fs:ro {
+    let state = stateDir()
+    if !validSpace(space) || state.len == 0 || state.len > 500 {
+        return ""
+    }
+    var pbuf: [768]u8
+    var b = text.NewStringBuilder(pbuf[..])
+    if !b.Append(state) || !b.Append("/") || !b.Append(space) || !b.Append("/meta") {
+        return ""
+    }
+    var raw: [1024]u8
+    let fd = fs.open_ro(b.String()) ?? -1i32
+    if fd < 0 {
+        return ""
+    }
+    defer fs.close(fd)
+    let rn = fs.pread(fd, 0u64, raw[..]) ?? 0usize
+    if rn < 6 || raw[0..5].as_str() != "base=" {
+        return ""
+    }
+    var end = 5usize
+    while end < rn && raw[end] != 10u8 && raw[end] != 13u8 {
+        end += 1
+    }
+    if end <= 5 || end - 5 > dst.len {
+        return ""
+    }
+    for k in 5..end {
+        dst[k - 5] = raw[k]
+    }
+    return dst[0..end - 5].as_str()
+}
+
+func readSavedBaseMeta(space: str, mut dirOut: []mut u8, mut digOut: []mut u8) -> (str, str) uses /env:ro, /fs:ro {
+    var baseDir = ""
+    var baseDigest = ""
+    if sessionPaths(space) && fs.exists(basePath) {
+        var raw: [2048]u8
+        let n = stdfs.ReadFileAll(basePath, raw[..]) ?? 0usize
+        if n > 0 {
+            let dirVal = value(raw[0..n], "base_dir")
+            if dirVal.len >= 2 && dirVal[0] == 34 {
+                let un = json.UnescapeString(dirVal, dirOut) ?? b""
+                baseDir = un.as_str()
+            }
+            let digVal = value(raw[0..n], "base_digest")
+            if digVal.len >= 2 && digVal[0] == 34 {
+                let un = json.UnescapeString(digVal, digOut) ?? b""
+                baseDigest = un.as_str()
+            }
+        }
+    }
+    if baseDir.len == 0 {
+        baseDir = readCellsMetaBase(space, dirOut)
+    }
+    return (baseDir, baseDigest)
 }
 
 func acquire() -> bool uses /fs:rw, /proc:exec {
@@ -315,7 +392,7 @@ func restorePolicy(cfg: &mut Config) -> bool uses /fs:rw {
         cfg.intent = "execute"
     }
     if cfg.intent == "plan" || cfg.intent == "review" {
-        if cfg.verification.len > 0 || cfg.backend == "--model" {
+        if cfg.verification.len > 0 || cfg.backend == "--model" || cfg.backend == "--harness" {
             return false
         }
     }
