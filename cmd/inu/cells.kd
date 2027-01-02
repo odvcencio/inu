@@ -542,6 +542,9 @@ func runTask(cfg: &Config, t: &Task) -> i32 uses /net:rw, /env:ro, /io/stdin:ro,
     if !external && !stageDriver(cfg.driver, c.adapter) {
         return failUsage("cannot stage executable adapter")
     }
+    if isHostLlmBackend(cfg.backend) && !preflightBackend(cfg) {
+        return 1
+    }
     var cwdBuf: [512]u8
     let cwd = proc.cell_here(cwdBuf[..])
     if cwd.len == 0 || cwd.len >= 480 || cwd == "/" {
@@ -605,6 +608,15 @@ func runTask(cfg: &Config, t: &Task) -> i32 uses /net:rw, /env:ro, /io/stdin:ro,
         probe[0] = "/bin/true"
         let rc = execute(&c, probe[..])
         if rc != 0 {
+            if responseLen == 0 {
+                if c.tier == "2" && c.warm {
+                    eprintln("inu: Tier-2 warm cell probe exited {} with empty output (check ~/.cache/cells/vm/vm-pool.sock.log or pass --vm-pool-sock)", rc)
+                } else if c.tier == "2" {
+                    eprintln("inu: Tier-2 cell probe exited {} with empty output (check KVM access and cells doctor)", rc)
+                } else {
+                    eprintln("inu: cell probe exited {} with empty output (check cells doctor)", rc)
+                }
+            }
             return result(t, space, rc, response[0..responseLen], cfg.report)
         }
     }

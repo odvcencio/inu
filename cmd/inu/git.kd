@@ -1,6 +1,8 @@
 pkg main
 
 import (
+    std.crypto
+    std.hex
     std.http
     std.json
     std.text
@@ -24,6 +26,7 @@ struct OneshotModelCfg {
     egressSock: str,
     egressModelSock: str,
     egressUrl: str,
+    egressGateway: str,
     awsRegion: str,
     awsProfile: str,
     timeoutMs: u64,
@@ -39,6 +42,7 @@ struct ChangeMetadata {
     insertions: u64,
     deletions: u64,
     binaryFiles: u64,
+    hasConflicts: bool,
 }
 
 struct OneshotStats {
@@ -63,6 +67,9 @@ var sessionCtxBuf: [65536]u8
 var sessionDiffCap: [32768]u8
 var sessionTmpStr: [8192]u8
 var gitPatBuf: [32768]u8
+var gitStreamChunk: [32768]u8
+var commitRankedFiles: [512]str
+var commitFileCapBuf: [65536]u8
 var groundNumsSeen: [256][32]u8
 var groundNumsLens: [256]usize
 
@@ -287,7 +294,7 @@ func generateOneshot(
         }
         let _ = fs.chmod(emptyWs, 0o700)
         defer {
-            let _ = fs.rmdir(emptyWs)
+            rmDirRecursive(emptyWs)
         }
         var pb = text.NewStringBuilder(oneshotPromptBuf[..])
         if !pb.Append(systemPrompt) || !pb.Append("\n\n") || !pb.Append(userPrompt) || !pb.Append("\n") {
@@ -375,7 +382,7 @@ func generateOneshot(
         var replyBody = b""
         if useEgress {
             let sock = if cfg.egressModelSock.len > 0 { cfg.egressModelSock } else { cfg.egressSock }
-            let envLine = buildEgressEnvelope(cfg.egressUrl, body, anthropic, egressWire[..])
+            let envLine = buildEgressEnvelopeWithGateway(cfg.egressUrl, cfg.egressGateway, body, anthropic, egressWire[..])
             if envLine.len == 0 {
                 eprintln("inu: egress request exceeds maximum wire size")
                 return b""
@@ -627,11 +634,73 @@ func gitListStagedFiles(repoDir: str, paths: []str, mut rawBuf: []mut u8, mut ou
     return (true, parseNulPathList(rawBuf[0..rawLen], out))
 }
 
-func gitHasUnmergedOrConflicts(repoDir: str, diffData: []u8) -> bool uses /proc:exec {
+func gitHasUnmergedIndex(repoDir: str) -> bool uses /proc:exec {
     var buf: [4096]u8
     var n = 0usize
     let unmerged = ["ls-files", "-u"]
-    if gitRun(repoDir, unmerged[..], b"", buf[..], &mut n) == 0 && text.TrimAscii(buf[0..n]).len > 0 {
+    return gitRun(repoDir, unmerged[..], b"", buf[..], &mut n) == 0 && text.TrimAscii(buf[0..n]).len > 0
+}
+
+func gitIsStagedPath(repoDir: str, path: str) -> bool uses /proc:exec {
+    if path.len == 0 {
+        return false
+    }
+    var buf: [1024]u8
+    var n = 0usize
+    let args = ["--literal-pathspecs", "diff", "--cached", "--name-only", "-z", "--", path]
+    return gitRun(repoDir, args[..], b"", buf[..], &mut n) == 0 && n > 0
+}
+
+func waitAndReapGit(pid: i32, timeoutMs: u64) -> (bool, i32) uses /proc:exec, /clock:ro {
+    let start = clock.mono_ns()
+    var status = 125i32
+    while true {
+        let r = proc.wait_nb(pid, &mut status)
+        if r.err != 0 {
+            return (false, 125)
+        }
+        if r.val {
+            return (true, status)
+        }
+        if (clock.mono_ns() - start) / 1000000u64 >= timeoutMs {
+            let _ = proc.kill(pid, 15)
+            clock.sleep_ms(50)
+            let _ = proc.kill(pid, 9)
+            for _ in 0..40 {
+                let rr = proc.wait_nb(pid, &mut status)
+                if rr.err != 0 || rr.val {
+                    break
+                }
+                clock.sleep_ms(5)
+            }
+            return (false, 124)
+        }
+        clock.sleep_ms(2)
+    }
+    return (false, 125)
+}
+
+func isAddedConflictLine(pfx: []u8, totalLen: usize) -> bool {
+    if pfx.len < 8 || pfx[0] != 43u8 {
+        return false
+    }
+    if pfx.len >= 9 {
+        let head = pfx[1..9].as_str()
+        if head == "<<<<<<< " || head == ">>>>>>> " {
+            return true
+        }
+    }
+    if totalLen == 8 && pfx[1..8].as_str() == "=======" {
+        return true
+    }
+    if totalLen == 9 && pfx.len >= 9 && pfx[8] == 13u8 && pfx[1..8].as_str() == "=======" {
+        return true
+    }
+    return false
+}
+
+func gitHasUnmergedOrConflicts(repoDir: str, diffData: []u8) -> bool uses /proc:exec {
+    if gitHasUnmergedIndex(repoDir) {
         return true
     }
     // Check added lines in diff for unresolved git conflict markers.
@@ -657,26 +726,94 @@ func gitHasUnmergedOrConflicts(repoDir: str, diffData: []u8) -> bool uses /proc:
     return false
 }
 
-func collectStagedMetadata(repoDir: str, paths: []str, indexEnv: []str) -> ChangeMetadata uses /proc:exec {
+// Stream `git diff --cached --binary` through incremental SHA-256 and conflict-marker
+// detection so arbitrarily large staged diffs (> 512 KiB) never overflow or fail.
+func collectStagedMetadata(repoDir: str, paths: []str, indexEnv: []str) -> ChangeMetadata uses /proc:exec, /fs:ro, /clock:ro {
     var meta = ChangeMetadata.{  }
-    var diffArgs: [160]str
-    diffArgs[0] = "--literal-pathspecs"
-    diffArgs[1] = "diff"
-    diffArgs[2] = "--cached"
-    diffArgs[3] = "--binary"
-    diffArgs[4] = "--no-ext-diff"
-    diffArgs[5] = "--no-color"
-    var dn = 6usize
+    var argv: [192]str
+    var dn = 0usize
+    for e in indexEnv {
+        if dn < argv.len {
+            argv[dn] = e; dn += 1
+        }
+    }
+    if dn + 12 + paths.len >= argv.len {
+        return meta
+    }
+    argv[dn] = "git"; dn += 1
+    argv[dn] = "--no-pager"; dn += 1
+    if repoDir.len > 0 {
+        argv[dn] = "-C"; dn += 1
+        argv[dn] = repoDir; dn += 1
+    }
+    argv[dn] = "--literal-pathspecs"; dn += 1
+    argv[dn] = "diff"; dn += 1
+    argv[dn] = "--cached"; dn += 1
+    argv[dn] = "--binary"; dn += 1
+    argv[dn] = "--no-ext-diff"; dn += 1
+    argv[dn] = "--no-color"; dn += 1
     if paths.len > 0 {
-        diffArgs[dn] = "--"; dn += 1
+        argv[dn] = "--"; dn += 1
         for p in paths {
-            if dn < diffArgs.len {
-                diffArgs[dn] = p; dn += 1
+            argv[dn] = p; dn += 1
+        }
+    }
+
+    var emptyEnv: [0]str
+    var inFd = -1i32
+    var outFd = -1i32
+    let pid = proc.start_pipes("/usr/bin/env", argv[0..dn], emptyEnv[..], "", &mut inFd, &mut outFd) ?? -1i32
+    if pid <= 0 || inFd < 0 || outFd < 0 {
+        if inFd >= 0 { fs.close(inFd) }
+        if outFd >= 0 { fs.close(outFd) }
+        return meta
+    }
+    fs.close(inFd)
+
+    var shaSt = crypto.Sha256State.{  }
+    crypto.Sha256Init(&mut shaSt)
+    var linePfx: [16]u8
+    var linePfxLen = 0usize
+    var lineTotalLen = 0usize
+    var hasConflict = false
+    var readErr = false
+
+    while true {
+        let rr = fs.read_fd(outFd, gitStreamChunk[..])
+        if rr.err != 0 {
+            readErr = true
+            break
+        }
+        if rr.val == 0 {
+            break
+        }
+        let chunk = gitStreamChunk[0..rr.val]
+        crypto.Sha256Update(&mut shaSt, chunk)
+        if !hasConflict {
+            for b in chunk {
+                if b == 10u8 {
+                    if isAddedConflictLine(linePfx[0..linePfxLen], lineTotalLen) {
+                        hasConflict = true
+                        break
+                    }
+                    linePfxLen = 0
+                    lineTotalLen = 0
+                } else {
+                    if linePfxLen < linePfx.len {
+                        linePfx[linePfxLen] = b
+                        linePfxLen += 1
+                    }
+                    lineTotalLen += 1
+                }
             }
         }
     }
-    var rawDiffLen = 0usize
-    if gitRunEnv(repoDir, indexEnv, diffArgs[0..dn], b"", gitOutBuf[..], &mut rawDiffLen, 60000) != 0 {
+    if !hasConflict && lineTotalLen > 0 && isAddedConflictLine(linePfx[0..linePfxLen], lineTotalLen) {
+        hasConflict = true
+    }
+    fs.close(outFd)
+    let (exited, exitStatus) = waitAndReapGit(pid, 60000u64)
+    if readErr || !exited || exitStatus != 0 {
         return meta
     }
 
@@ -729,18 +866,153 @@ func collectStagedMetadata(repoDir: str, paths: []str, indexEnv: []str) -> Chang
         return meta
     }
 
+    var dig = crypto.Sha256Digest.{  }
+    crypto.Sha256Final(&mut shaSt, &mut dig)
     var hexBuf: [64]u8
-    let dig = sha256HexBytes(gitOutBuf[0..rawDiffLen], hexBuf[..])
-    if dig.len != 64 {
+    let hn = hex.Encode(dig.bytes, hexBuf[..])
+    if hn.err != 0 || hn.val != 64 {
         return meta
     }
     var db = text.NewStringBuilder(meta.digest[..])
-    if !db.Append("sha256:") || !db.Append(dig) {
+    if !db.Append("sha256:") || !db.Append(hexBuf[0..64].as_str()) {
         return meta
     }
     meta.digestLen = db.Len()
+    meta.hasConflicts = hasConflict
     meta.valid = true
     return meta
+}
+
+// Gather a prioritized, budget-capped staged diff per file using streaming pipes
+// so even huge single-file diffs (> 512 KiB) never fail or overflow buffers.
+func gatherBudgetedCommitDiff(
+    repoDir: str,
+    stagedFiles: []str,
+    budget: usize,
+    mut dst: []mut u8,
+) -> usize uses /proc:exec, /fs:ro, /clock:ro {
+    var effBudget = budget
+    if effBudget == 0 || effBudget > dst.len {
+        effBudget = dst.len
+    }
+    var rCount = 0usize
+    for prio in 0..4usize {
+        for f in stagedFiles {
+            if prFilePriority(f) == prio && rCount < commitRankedFiles.len {
+                commitRankedFiles[rCount] = f
+                rCount += 1
+            }
+        }
+    }
+
+    var wb = text.NewStringBuilder(dst[0..effBudget])
+    var skipped = 0usize
+    var emptyEnv: [0]str
+    for i in 0..rCount {
+        let f = commitRankedFiles[i]
+        let prio = prFilePriority(f)
+        if wb.Len() + 256 >= effBudget {
+            skipped += 1
+            continue
+        }
+        var argv: [16]str
+        var an = 0usize
+        argv[an] = "git"; an += 1
+        argv[an] = "--no-pager"; an += 1
+        if repoDir.len > 0 {
+            argv[an] = "-C"; an += 1
+            argv[an] = repoDir; an += 1
+        }
+        argv[an] = "--literal-pathspecs"; an += 1
+        argv[an] = "diff"; an += 1
+        argv[an] = "--cached"; an += 1
+        argv[an] = "--no-ext-diff"; an += 1
+        argv[an] = "--no-color"; an += 1
+        argv[an] = "--"; an += 1
+        argv[an] = f; an += 1
+
+        var inFd = -1i32
+        var outFd = -1i32
+        let pid = proc.start_pipes("/usr/bin/env", argv[0..an], emptyEnv[..], "", &mut inFd, &mut outFd) ?? -1i32
+        if pid <= 0 || inFd < 0 || outFd < 0 {
+            if inFd >= 0 { fs.close(inFd) }
+            if outFd >= 0 { fs.close(outFd) }
+            continue
+        }
+        fs.close(inFd)
+
+        let rem = if effBudget > wb.Len() + 128 { effBudget - wb.Len() - 128 } else { 0usize }
+        let capLimit = if rem < commitFileCapBuf.len { rem } else { commitFileCapBuf.len }
+        var kept = 0usize
+        var totalBytes = 0usize
+        while true {
+            let rr = fs.read_fd(outFd, gitStreamChunk[..])
+            if rr.err != 0 || rr.val == 0 {
+                break
+            }
+            let chunk = gitStreamChunk[0..rr.val]
+            totalBytes += chunk.len
+            if kept < capLimit {
+                let take = if capLimit - kept < chunk.len { capLimit - kept } else { chunk.len }
+                for k in 0..take {
+                    commitFileCapBuf[kept + k] = chunk[k]
+                }
+                kept += take
+            }
+        }
+        fs.close(outFd)
+        let (exited, exitStatus) = waitAndReapGit(pid, 60000u64)
+        if !exited || exitStatus != 0 || totalBytes == 0 {
+            continue
+        }
+        // Avoid splitting a multi-byte UTF-8 character at the truncation boundary.
+        if totalBytes > kept && kept > 0 {
+            var trimEnd = kept
+            while trimEnd > 0 && trimEnd + 4 > kept && (commitFileCapBuf[trimEnd - 1] & 0xC0u8) == 0x80u8 {
+                trimEnd -= 1
+            }
+            if trimEnd > 0 && commitFileCapBuf[trimEnd - 1] >= 0xC0u8 {
+                trimEnd -= 1
+            }
+            if trimEnd > 0 {
+                kept = trimEnd
+            }
+        }
+        let slice = commitFileCapBuf[0..kept]
+        if str.contains(slice.as_str(), "Binary files ") && str.contains(slice.as_str(), " differ") {
+            let _ = wb.Append("diff --binary ")
+            let _ = wb.Append(f)
+            let _ = wb.Append(" (binary omitted)\n")
+            continue
+        }
+        if prio == 3 && totalBytes > 16384 {
+            let _ = wb.Append("diff --generated ")
+            let _ = wb.Append(f)
+            let _ = wb.Append(" (large generated/lock file omitted: ")
+            let _ = wb.AppendU64(totalBytes as u64)
+            let _ = wb.Append(" bytes)\n")
+            skipped += 1
+            continue
+        }
+        let _ = wb.Append(slice.as_str())
+        if kept > 0 && slice[kept - 1] != 10u8 {
+            let _ = wb.Append("\n")
+        }
+        if totalBytes > kept {
+            let _ = wb.Append("[... truncated ")
+            let _ = wb.Append(f)
+            let _ = wb.Append(" (")
+            let _ = wb.AppendU64(totalBytes as u64)
+            let _ = wb.Append(" bytes total) ...]\n")
+            skipped += 1
+        }
+    }
+    if skipped > 0 {
+        let _ = wb.Append("\n[... ")
+        let _ = wb.AppendU64(skipped as u64)
+        let _ = wb.Append(" file(s) omitted or truncated for commit prompt budget ...]\n")
+    }
+    return wb.Len()
 }
 
 // Create an isolated sibling copy of the git index restricted strictly to `paths`

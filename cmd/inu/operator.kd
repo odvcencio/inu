@@ -20,7 +20,20 @@ func inspectionOnly(exe: str) -> bool {
     return exe == "/bin/cat" || exe == "/bin/ls" || exe == "/bin/grep" || exe == "/usr/bin/cat" || exe == "/usr/bin/ls" || exe == "/usr/bin/grep" || exe == "/usr/bin/head" || exe == "/usr/bin/tail" || exe == "/usr/bin/wc"
 }
 
-func doctor() -> i32 uses /proc:exec, /io/stderr:wo, /io/stdout:wo {
+func whichTool(name: str, mut dst: []mut u8) -> str uses /proc:exec, /fs:ro {
+    let args = [name]
+    var n = 0usize
+    let rc = proc.run("/usr/bin/which", args[..], b"", dst, &mut n, 5000) ?? -1i32
+    if rc == 0 && n > 0 && n < dst.len {
+        let p = text.TrimAscii(dst[0..n]).as_str()
+        if safePath(p) && fs.exists(p) {
+            return p
+        }
+    }
+    return ""
+}
+
+func doctor() -> i32 uses /proc:exec, /fs:ro, /env:ro, /io/stderr:wo, /io/stdout:wo {
     var args: [3]str
     args[0] = "cells"
     args[1] = "doctor"
@@ -34,6 +47,49 @@ func doctor() -> i32 uses /proc:exec, /io/stderr:wo, /io/stdout:wo {
     args[1] = "version"
     let status = invoke(args[0..2])
     println("{}", response[0..responseLen].as_str())
+
+    var tb: [512]u8
+    let gitBin = whichTool("git", tb[..])
+    println("tool git: {}", if gitBin.len > 0 { gitBin } else { "missing" })
+    let ghBin = whichTool("gh", tb[..])
+    println("tool gh: {}", if ghBin.len > 0 { ghBin } else { "missing" })
+    let kudaEnv = os.env("INU_KUDA") ?? ""
+    var kudaPath = ""
+    if kudaEnv.len > 0 && safePath(kudaEnv) && fs.exists(kudaEnv) {
+        kudaPath = kudaEnv
+    } else {
+        kudaPath = whichTool("kuda", tb[..])
+    }
+    println("tool kuda: {}", if kudaPath.len > 0 { kudaPath } else { "missing" })
+
+    // Provider readiness checks (presence only; NEVER print secret/key values).
+    let curBin = resolveCursorBin(tb[..])
+    println("provider cursor: {}", if curBin.len > 0 { curBin } else { "not found (set INU_CURSOR_BIN or install agent)" })
+    let cdxBin = resolveCodexBin(tb[..])
+    println("provider codex: {}", if cdxBin.len > 0 { cdxBin } else { "not found (set INU_CODEX_BIN or install codex)" })
+    let cldBin = resolveClaudeBin(tb[..])
+    println("provider claude: {}", if cldBin.len > 0 { cldBin } else { "not found (set INU_CLAUDE_BIN or install claude)" })
+
+    let orKey = os.env("OPENROUTER_API_KEY") ?? ""
+    println("provider openrouter: {}", if validHeaderVal(orKey) { "ready (OPENROUTER_API_KEY set)" } else { "not configured (set OPENROUTER_API_KEY or use --egress-model-sock)" })
+
+    let brBearer = os.env("AWS_BEARER_TOKEN_BEDROCK") ?? ""
+    let brProf = resolveAwsProfile("")
+    var regBuf: [64]u8
+    let brReg = resolveAwsRegion("", brProf, regBuf[..])
+    if brBearer.len > 0 && validHeaderVal(brBearer) {
+        println("provider bedrock: ready (bearer token, region={})", brReg)
+    } else {
+        var creds: AwsCreds
+        let hasCreds = validAwsProfile(brProf) && resolveAwsCredentials(brProf, &mut creds) && creds.valid
+        for i in 0..creds.secretKey.len { creds.secretKey[i] = 0u8 }
+        for i in 0..creds.sessionToken.len { creds.sessionToken[i] = 0u8 }
+        if hasCreds {
+            println("provider bedrock: ready (SigV4 creds, region={}, profile={})", brReg, brProf)
+        } else {
+            println("provider bedrock: not configured (set AWS_BEARER_TOKEN_BEDROCK, AWS_ACCESS_KEY_ID+AWS_SECRET_ACCESS_KEY, or ~/.aws/credentials)")
+        }
+    }
     return status
 }
 

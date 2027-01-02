@@ -210,10 +210,11 @@ func testCliValidationAndSwarmEmit() -> bool uses /proc:exec, /fs:rw, /net:rw, /
     let b4 = [bin, "-p", "x", "--harness", "/bin/cat", "--vm-pool-sock", sock]
     let b5 = [bin, "-p", "x", "--harness", "/bin/cat", "--factotum-sock", reg]
     let b6 = [bin, "-p", "x", "--harness", "/bin/cat", "--egress-sock", root]
-    let b7 = [bin, "-p", "x", "--local", "gpt-4o", "--egress-model-sock", reg, "--egress-url", "https://api.openai.com/v1/chat/completions"]
+    let b7 = [bin, "-p", "x", "--local", "openai/gpt-6.3-astra", "--egress-model-sock", reg, "--egress-url", "https://api.openai.com/v1/chat/completions"]
     let b8 = [bin, "-p", "x", "--harness", "/bin/cat", "--egress-sock", sock, "--egress-url", "https://api.openai.com/v1/chat/completions"]
-    let b9 = [bin, "-p", "x", "--local", "gpt-4o", "--egress-url", "https://api.openai.com/v1/chat/completions"]
-    let b10 = [bin, "-p", "x", "--local", "gpt-4o", "--peer", "100.64.0.1:8421", "--egress-sock", sock, "--egress-url", "https://api.openai.com/v1/chat/completions"]
+    let b9 = [bin, "-p", "x", "--local", "openai/gpt-6.3-astra", "--egress-url", "https://api.openai.com/v1/chat/completions"]
+    let b10 = [bin, "-p", "x", "--local", "openai/gpt-6.3-astra", "--peer", "100.64.0.1:8421", "--egress-sock", sock, "--egress-url", "https://api.openai.com/v1/chat/completions"]
+    let b11 = [bin, "-p", "x", "--local", "openai/gpt-6.3-astra", "--egress-gateway", "gw1"]
     if runCmd(b1[..], b"", outBuf[..], &mut n) != 2 ||
        runCmd(b2[..], b"", outBuf[..], &mut n) != 2 ||
        runCmd(b3[..], b"", outBuf[..], &mut n) != 2 ||
@@ -223,13 +224,14 @@ func testCliValidationAndSwarmEmit() -> bool uses /proc:exec, /fs:rw, /net:rw, /
        runCmd(b7[..], b"", outBuf[..], &mut n) != 2 ||
        runCmd(b8[..], b"", outBuf[..], &mut n) != 2 ||
        runCmd(b9[..], b"", outBuf[..], &mut n) != 2 ||
-       runCmd(b10[..], b"", outBuf[..], &mut n) != 2 {
+       runCmd(b10[..], b"", outBuf[..], &mut n) != 2 ||
+       runCmd(b11[..], b"", outBuf[..], &mut n) != 2 {
         eprintln("FAIL: expected fail-closed exit 2 on invalid CLI flags")
         return false
     }
 
-    // 3. Swarm --emit forwards Tier-2 warm KVM, sockets, and egress-url into valid .eus recipe.
-    let em = [bin, "swarm", "--emit", "--local", "gpt-4o", "--tier=2", "--warm", "--vm-pool-sock", sock, "--kuda", "--factotum-sock", sock, "--egress-sock", sock, "--egress-model-sock", sock, "--egress-url", "https://api.openai.com/v1/chat/completions"]
+    // 3. Swarm --emit forwards Tier-2 warm KVM, sockets, gateway, and egress-url into valid .eus recipe.
+    let em = [bin, "swarm", "--emit", "--local", "openai/gpt-6.3-astra", "--tier=2", "--warm", "--vm-pool-sock", sock, "--kuda", "--factotum-sock", sock, "--egress-sock", sock, "--egress-model-sock", sock, "--egress-url", "https://api.openai.com/v1/chat/completions", "--egress-gateway", "openai-main"]
     let job = b"{\"name\":\"birch\",\"prompt\":\"check files\"}\n"
     if runCmd(em[..], job, outBuf[..], &mut n) != 0 {
         eprintln("FAIL: swarm --emit failed: {}", outBuf[0..n].as_str())
@@ -243,7 +245,8 @@ func testCliValidationAndSwarmEmit() -> bool uses /proc:exec, /fs:rw, /net:rw, /
        !str.contains(recipe, "\"--factotum-sock\"") ||
        !str.contains(recipe, "\"--egress-sock\"") ||
        !str.contains(recipe, "\"--egress-model-sock\"") ||
-       !str.contains(recipe, "\"--egress-url\", \"https://api.openai.com/v1/chat/completions\"") {
+       !str.contains(recipe, "\"--egress-url\", \"https://api.openai.com/v1/chat/completions\"") ||
+       !str.contains(recipe, "\"--egress-gateway\", \"openai-main\"") {
         eprintln("FAIL: swarm --emit missing expected flags:\n{}", recipe)
         return false
     }
@@ -327,16 +330,16 @@ func testEgressMockLive() -> bool uses /proc:exec, /fs:rw, /net:rw, /clock:ro, /
         fs.unlink(logFile)
     }
 
-    // Sub-test A: 2-turn OpenAI tool loop over --egress-model-sock (zero API keys on wire).
+    // Sub-test A: 2-turn OpenAI tool loop over --egress-model-sock + --egress-gateway (zero API keys on wire).
     let env = [pathEnv, homeEnv, stateEnv, tmpEnv, xdgEnv]
-    let argsA = ["--local", "gpt-4o", "--egress-model-sock", sock, "--egress-url", "https://api.openai.com/v1/chat/completions", "--json", "-p", "read input via egress"]
+    let argsA = ["--local", "openai/gpt-6.3-astra", "--egress-model-sock", sock, "--egress-url", "https://api.openai.com/v1/chat/completions", "--egress-gateway", "openai-main", "--json", "-p", "read input via egress"]
     let chA = proc.start(bin, argsA[..], env[..], proj, "", logFile, logFile)
     if chA.err != 0 {
         eprintln("FAIL: could not start inu for OpenAI egress test")
         return false
     }
 
-    // Turn 1: expect POST to OpenAI URL, zero auth headers, reply with /bin/cat input.
+    // Turn 1: expect POST to OpenAI URL with gateway, zero auth headers, deterministic prompt (no workspace).
     let cfd1 = net.accept_timeout(lfd, 15000u32) ?? -1i32
     if cfd1 < 0 {
         let _ = proc.kill(chA.val, 9)
@@ -348,7 +351,9 @@ func testEgressMockLive() -> bool uses /proc:exec, /fs:rw, /net:rw, /clock:ro, /
     let ok1 = n1 > 0 &&
         str.contains(wire1, "\"method\":\"POST\"") &&
         str.contains(wire1, "\"url\":\"https://api.openai.com/v1/chat/completions\"") &&
+        str.contains(wire1, "\"gateway\":\"openai-main\"") &&
         str.contains(wire1, "\"Content-Type\":\"application/json\"") &&
+        !str.contains(wire1, "\\\"workspace\\\":") &&
         !str.contains(wire1, "Authorization") &&
         !str.contains(wire1, "x-api-key") &&
         !str.contains(wire1, "Bearer")
@@ -417,7 +422,7 @@ func testEgressMockLive() -> bool uses /proc:exec, /fs:rw, /net:rw, /clock:ro, /
     }
 
     // Sub-test C: 402 EUS5101 budget exceeded fails closed with exit 125.
-    let argsC = ["--local", "gpt-4o", "--egress-model-sock", sock, "--egress-url", "https://api.openai.com/v1/chat/completions", "--json", "-p", "budget exceeded test"]
+    let argsC = ["--local", "openai/gpt-6.3-astra", "--egress-model-sock", sock, "--egress-url", "https://api.openai.com/v1/chat/completions", "--json", "-p", "budget exceeded test"]
     let chC = proc.start(bin, argsC[..], env[..], proj, "", logFile, logFile)
     if chC.err != 0 {
         return false
@@ -441,7 +446,7 @@ func testEgressMockLive() -> bool uses /proc:exec, /fs:rw, /net:rw, /clock:ro, /
     }
 
     // Sub-test D: 403 EUS5102 allowlist deny fails closed with exit 125.
-    let argsD = ["--local", "gpt-4o", "--egress-model-sock", sock, "--egress-url", "https://evil.example/v1/chat/completions", "--json", "-p", "deny test"]
+    let argsD = ["--local", "openai/gpt-6.3-astra", "--egress-model-sock", sock, "--egress-url", "https://evil.example/v1/chat/completions", "--json", "-p", "deny test"]
     let chD = proc.start(bin, argsD[..], env[..], proj, "", logFile, logFile)
     if chD.err != 0 {
         return false
@@ -464,11 +469,36 @@ func testEgressMockLive() -> bool uses /proc:exec, /fs:rw, /net:rw, /clock:ro, /
         return false
     }
 
-    println("PASS egress_unix_socket_openai_anthropic_402_and_403")
+    // Sub-test E: Non-EUS5103 404 reports honest gateway error (NOT EUS5103 tape miss!).
+    let argsE = ["--local", "openai/gpt-6.3-astra", "--egress-model-sock", sock, "--egress-url", "https://api.openai.com/v1/chat/completions", "--egress-gateway", "missing-gw", "--json", "-p", "missing gw test"]
+    let chE = proc.start(bin, argsE[..], env[..], proj, "", logFile, logFile)
+    if chE.err != 0 {
+        return false
+    }
+    let cfdE = net.accept_timeout(lfd, 15000u32) ?? -1i32
+    if cfdE < 0 {
+        let _ = proc.kill(chE.val, 9)
+        return false
+    }
+    let _ = readSockLine(cfdE, reqBuf[..])
+    let _ = writeAllSock(cfdE, b"404\n{\"error\":\"gateway not found\"}")
+    net.close(cfdE)
+    let (doneE, rcE) = waitProc(chE.val, 15000u64)
+    let outLenE = stdfs.ReadFileAll(logFile, outBuf[..]) ?? 0usize
+    var wsEBuf: [64]u8
+    let wsE = fieldStr(lastLine(outBuf[0..outLenE]), "workspace", wsEBuf[..])
+    defer rmWorkspace(wsE)
+    let outE = outBuf[0..outLenE].as_str()
+    if !doneE || rcE != 125 || str.contains(outE, "EUS5103") || !str.contains(outE, "gateway not found") {
+        eprintln("FAIL: honest 404 check failed rc={} out={}", rcE, outE)
+        return false
+    }
+
+    println("PASS egress_unix_socket_openai_anthropic_402_403_and_honest_404")
     return true
 }
 
-func testTapeReplayAndTimeTravel(tapeFileOut: &mut str, mut tapePathBuf: []mut u8) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+func testTapeReplayAndTimeTravel(tapeFileOut: &mut str, mut tapePathBuf: []mut u8) -> bool uses /proc:exec, /fs:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     var n = 0usize
     // 1. Run a 3-step deterministic stdio session (argv write, argv append, kuda script).
     var flowBuf: [2048]u8
@@ -574,8 +604,37 @@ func testTapeReplayAndTimeTravel(tapeFileOut: &mut str, mut tapePathBuf: []mut u
         return false
     }
 
+    // 5b. Replaying from a different directory without --dir prints explicit stderr hint suggesting --dir!
+    let repHintEnv = [pathEnv, homeEnv, stateEnv, tmpEnv, xdgEnv]
+    let repHintArgs = ["replay", tapePath]
+    var hintLogBuf: [560]u8
+    let hintLog = format(hintLogBuf[..], "{}/replay-hint.out", root) ?? ""
+    let chHint = proc.start(bin, repHintArgs[..], repHintEnv[..], mutDir, "", hintLog, hintLog)
+    if chHint.err != 0 {
+        eprintln("FAIL: could not start replay base-mismatch hint check")
+        return false
+    }
+    let (doneH, rcH) = waitProc(chHint.val, 15000u64)
+    let hintLen = stdfs.ReadFileAll(hintLog, outBuf[..]) ?? 0usize
+    fs.unlink(hintLog)
+    let hintTxt = outBuf[0..hintLen].as_str()
+    // Cleanup workspace created by replay hint run.
+    let wsPos = str.index_of(hintTxt, "workspace=")
+    if wsPos >= 0 {
+        let s0 = (wsPos as usize) + 10
+        var s1 = s0
+        while s1 < hintTxt.len && hintTxt.bytes()[s1] != 32u8 && hintTxt.bytes()[s1] != 10u8 {
+            s1 += 1
+        }
+        rmWorkspace(hintTxt.bytes()[s0..s1].as_str())
+    }
+    if !doneH || rcH != 1 || !str.contains(hintTxt, "pass --dir PATH") || !str.contains(hintTxt, proj) {
+        eprintln("FAIL: replay base-mismatch hint missing expected --dir guidance: {}", hintTxt)
+        return false
+    }
+
     // 6. Security check: offline replay must reject LLM flags & --override-prompt without --from-step.
-    let badRep1 = [bin, "replay", tapePath, "--local", "gpt-4o"]
+    let badRep1 = [bin, "replay", tapePath, "--local", "openai/gpt-6.3-astra"]
     let badRep2 = [bin, "replay", tapePath, "--override-prompt", "oops"]
     let badRep3 = [bin, "replay", tapePath, "--from-step", "99", "--stdio"]
     if runCmd(badRep1[..], b"", outBuf[..], &mut n) != 2 ||
@@ -811,7 +870,7 @@ func testTier2WarmKvm(tapePath: str) -> bool uses /proc:exec, /fs:rw, /net:rw, /
         "--from-step", "1",
         "--override-prompt", "finish from tier2 warm kvm",
         "--tier=2", "--warm", "--vm-pool-sock", poolSock, "--kuda",
-        "--local", "gpt-4o",
+        "--local", "openai/gpt-6.3-astra",
         "--egress-model-sock", egSock,
         "--egress-url", "https://api.openai.com/v1/chat/completions",
         "--json",

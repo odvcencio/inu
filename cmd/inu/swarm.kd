@@ -99,6 +99,9 @@ func step(b: &mut text.StringBuilder, cfg: &Config, exe: str, t: &Task) -> bool 
     if cfg.egressUrl.len > 0 && (!b.Append("\", \"--egress-url\", \"") || !b.Append(cfg.egressUrl)) {
         return false
     }
+    if cfg.egressGateway.len > 0 && (!b.Append("\", \"--egress-gateway\", \"") || !b.Append(cfg.egressGateway)) {
+        return false
+    }
     if !b.Append("\", \"--timeout-ms\", \"") || !b.Append(cfg.timeout) {
         return false
     }
